@@ -576,7 +576,7 @@ async function cmdBuild() {
   await fsp.mkdir(buildDir, { recursive: true })
   await fsp.rm(stageDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
 
-  const manifest = JSON.parse(fs.readFileSync(path.join(worktree, '.fast-window-dev-protocol', 'fw-app.json'), 'utf8'))
+  const manifest = JSON.parse(fs.readFileSync(path.join(worktree, 'fw-app.json'), 'utf8'))
   const exeName = String(manifest?.package?.windowsExecutable || '').trim()
   if (!exeName) throw new Error('fw-app.json 缺少 package.windowsExecutable')
 
@@ -686,10 +686,10 @@ function alignPubspecLockMtime(worktree) {
 }
 
 async function loadPackZipDirectory(worktree) {
-  const toolPath = path.join(worktree, '.fast-window-dev-protocol', 'fast-window-dev-tool.mjs')
-  const module = await import(pathToFileURL(toolPath).href)
+  const modulePath = path.join(worktree, 'scripts', 'lib', 'v5-app-zip.mjs')
+  const module = await import(pathToFileURL(modulePath).href)
   if (typeof module.packZipDirectory !== 'function') {
-    throw new Error(`协议工具未导出 packZipDirectory: ${toolPath}`)
+    throw new Error(`ZIP 打包模块未导出 packZipDirectory: ${modulePath}`)
   }
   return module.packZipDirectory
 }
@@ -774,7 +774,7 @@ async function cmdTest() {
   const depsStore = requireEnv('EUCLI_CF_DEPS_STORE')
   const env = flutterEnv(depsStore, buildDir)
 
-  const manifest = JSON.parse(fs.readFileSync(path.join(worktree, '.fast-window-dev-protocol', 'fw-app.json'), 'utf8'))
+  const manifest = JSON.parse(fs.readFileSync(path.join(worktree, 'fw-app.json'), 'utf8'))
   const exeName = String(manifest?.package?.windowsExecutable || '').trim()
   const exePath = path.join(buildDir, 'stage', 'package', exeName)
   if (!exeName || !fs.existsSync(exePath)) {
