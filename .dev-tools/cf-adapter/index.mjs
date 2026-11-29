@@ -5,9 +5,11 @@ import os from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
+import { pathToFileURL } from 'node:url'
 
 const VERIFY_PROFILE = 'dev'
 const VERIFY_CMAKE_CONFIG = 'Debug'
+const PACKAGE_PROFILE = 'release'
 
 function emit(payload, exitCode) {
   process.stdout.write(`${JSON.stringify(payload)}\n`)
@@ -644,18 +646,7 @@ async function cmdBuild() {
         if (stageErr) throw stageErr
       } else {
         // Full dev profile build (also fixes pubspec.lock mtime > pubspec.yaml to avoid duplicate pub get)
-        const yamlPath = path.join(worktree, 'pubspec.yaml')
-        const lockPath = path.join(worktree, 'pubspec.lock')
-        if (fs.existsSync(yamlPath) && fs.existsSync(lockPath)) {
-          try {
-            const ySt = fs.statSync(yamlPath)
-            const lSt = fs.statSync(lockPath)
-            if (lSt.mtimeMs <= ySt.mtimeMs) {
-              const t = new Date(ySt.mtimeMs + 1000)
-              await fsp.utimes(lockPath, t, t)
-            }
-          } catch {}
-        }
+        alignPubspecLockMtime(worktree)
         const stageScript = path.join(shortRoot, 'scripts', 'stage-app.mjs')
         await spawnCmd(
           'node',
@@ -678,6 +669,103 @@ async function cmdBuild() {
     await cleanupWorktreeIntermediates(worktree)
     restoreGeneratedFiles(snap)
   }
+}
+
+function alignPubspecLockMtime(worktree) {
+  const yamlPath = path.join(worktree, 'pubspec.yaml')
+  const lockPath = path.join(worktree, 'pubspec.lock')
+  if (!fs.existsSync(yamlPath) || !fs.existsSync(lockPath)) return
+  try {
+    const yamlStat = fs.statSync(yamlPath)
+    const lockStat = fs.statSync(lockPath)
+    if (lockStat.mtimeMs <= yamlStat.mtimeMs) {
+      const target = new Date(yamlStat.mtimeMs + 1000)
+      fs.utimesSync(lockPath, target, target)
+    }
+  } catch {}
+}
+
+async function loadPackZipDirectory(worktree) {
+  const toolPath = path.join(worktree, '.fast-window-dev-protocol', 'fast-window-dev-tool.mjs')
+  const module = await import(pathToFileURL(toolPath).href)
+  if (typeof module.packZipDirectory !== 'function') {
+    throw new Error(`协议工具未导出 packZipDirectory: ${toolPath}`)
+  }
+  return module.packZipDirectory
+}
+
+async function sha256FileHex(filePath) {
+  return await new Promise((resolve, reject) => {
+    const hash = crypto.createHash('sha256')
+    const stream = fs.createReadStream(filePath)
+    stream.on('error', reject)
+    stream.on('data', chunk => hash.update(chunk))
+    stream.on('end', () => resolve(hash.digest('hex')))
+  })
+}
+
+async function cmdPackage() {
+  const worktree = requireEnv('EUCLI_CF_WORKTREE')
+  const buildDir = requireEnv('EUCLI_CF_BUILD_DIR')
+  const depsStore = requireEnv('EUCLI_CF_DEPS_STORE')
+  const releaseFlutterBuildDir = path.join(buildDir, 'release-flutter-build')
+  const releaseStageDir = path.join(buildDir, 'release-stage')
+  const releaseOutDir = path.join(buildDir, 'release-out')
+
+  await fsp.rm(releaseStageDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
+  await fsp.rm(releaseOutDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
+  await fsp.mkdir(buildDir, { recursive: true })
+
+  const snap = snapshotGeneratedFiles(worktree)
+  try {
+    await withCanonicalBuildEnv(worktree, buildDir, releaseFlutterBuildDir, async shortRoot => {
+      const env = flutterEnv(depsStore, buildDir, releaseFlutterBuildDir, false)
+      const nodeOpts = [env.NODE_OPTIONS, '--preserve-symlinks', '--preserve-symlinks-main'].filter(Boolean).join(' ')
+      const runEnv = { ...env, NODE_OPTIONS: nodeOpts }
+
+      alignPubspecLockMtime(worktree)
+      const stageScript = path.join(shortRoot, 'scripts', 'stage-app.mjs')
+      await spawnCmd(
+        'node',
+        ['--preserve-symlinks', '--preserve-symlinks-main', stageScript, '--profile', PACKAGE_PROFILE, '--stage-dir', releaseStageDir],
+        { cwd: shortRoot, env: runEnv },
+      )
+    })
+
+    const packageDir = path.join(releaseStageDir, 'package')
+    const manifest = JSON.parse(fs.readFileSync(path.join(packageDir, 'fw-app.json'), 'utf8'))
+    const appId = String(manifest.id || '').trim()
+    const version = String(manifest.version || '').trim()
+    const exeName = String(manifest?.package?.windowsExecutable || '').trim()
+    if (!appId || !version || !exeName) {
+      throw new Error('运行时清单 fw-app.json 缺少 id/version/package.windowsExecutable')
+    }
+    if (!fs.existsSync(path.join(packageDir, exeName))) {
+      throw new Error(`运行时清单声明的入口程序不存在: ${path.join(packageDir, exeName)}`)
+    }
+
+    const packZipDirectory = await loadPackZipDirectory(worktree)
+    await fsp.mkdir(releaseOutDir, { recursive: true })
+    const zipName = `${appId}-${version}-windows.zip`
+    const zipPath = path.join(releaseOutDir, zipName)
+    await fsp.rm(zipPath, { force: true })
+    packZipDirectory(packageDir, zipPath)
+
+    const sha256 = await sha256FileHex(zipPath)
+    const sizeBytes = fs.statSync(zipPath).size
+    return { appId, version, zipName, zipPath, sha256, sizeBytes, stageDir: releaseStageDir }
+  } finally {
+    await cleanupWorktreeIntermediates(worktree)
+    restoreGeneratedFiles(snap)
+    await fsp.rm(releaseStageDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }).catch(() => {})
+    await fsp.rm(releaseFlutterBuildDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }).catch(() => {})
+  }
+}
+
+async function cmdTestApp() {
+  const worktree = requireEnv('EUCLI_CF_WORKTREE')
+  const depsStore = requireEnv('EUCLI_CF_DEPS_STORE')
+  await spawnCmd('flutter', ['test'], { cwd: worktree, env: flutterEnv(depsStore) })
 }
 
 async function cmdTest() {
@@ -723,6 +811,23 @@ async function main() {
     case 'test':
       await cmdTest()
       ok()
+      break
+    case 'package':
+      try {
+        const result = await cmdPackage()
+        process.stdout.write(`${JSON.stringify(result)}\n`)
+      } catch (err) {
+        process.stderr.write(`[cf-adapter] package 失败: ${err?.message || err}\n`)
+        process.exitCode = 1
+      }
+      break
+    case 'test-app':
+      try {
+        await cmdTestApp()
+      } catch (err) {
+        process.stderr.write(`[cf-adapter] test-app 失败: ${err?.message || err}\n`)
+        process.exitCode = 1
+      }
       break
     default:
       fail(`未知适配器子命令: ${sub || '(空)'}`)
