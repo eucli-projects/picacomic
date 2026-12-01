@@ -5,8 +5,8 @@ import test from 'node:test'
 
 import { loadAppConfig, rootDir, V5_APP_MANIFEST_PATH } from '../lib/v5-app-package-manifest.mjs'
 
-const EUCLI_RUN_ACTION_NAMES = ['package', 'package-cleanup', 'test', 'test-app', 'version-check', 'version-dry']
-const PACKAGE_ARTIFACT_FIELDS = ['path', 'name', 'sha256', 'branch']
+const EUCLI_RUN_ACTION_NAMES = ['package', 'test', 'test-app', 'version-check', 'version-dry']
+const PACKAGE_ARTIFACT_FIELDS = ['path', 'name', 'sha256']
 
 // 打包库必须能读取应用真实的协议清单与构建配置：清单规则一变，这里第一时间暴露两边脱节。
 test('打包库能读取真实的应用清单与构建配置', async () => {
