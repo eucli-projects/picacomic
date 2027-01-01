@@ -53,6 +53,7 @@
 | [verify-testdata](.dev-tools/cmd/verify-testdata/README.md) | 造数契约自检原子 | 确定性指纹、追加防重、路径守卫与安全回收 |
 | [verify-repro-build](.dev-tools/cmd/verify-repro-build/README.md) | 可复现构建验收原子 | 双独立缓存下构建产物逐字节 SHA-256 一致核验 |
 | [verify-benchmark](.dev-tools/cmd/verify-benchmark/README.md) | 性能基准验收原子 | 预热 + 多轮采样中位数/P95 性能门禁 |
+| [verify-build-cache](.dev-tools/cmd/verify-build-cache/README.md) | 云端构建缓存互通门禁原子 | 校验 CI 与发版工作流 Flutter/Pub/Go/Windows 原生构建缓存键一致且合规 |
 
 ### 四、按仓定制占位入口（`verify-placeholders`）
 
@@ -64,6 +65,5 @@
 | [verify-extension-install](.dev-tools/cmd/verify-extension-install/README.md) | 扩展安装与破包拦截 | 强化自定义 JS 漫画源导入校验时 |
 | [verify-subprocess-safety](.dev-tools/cmd/verify-subprocess-safety/README.md) | 子进程限流与进程树安全终止 | 业务派生外部子进程需防洪与清扫时 |
 | [verify-security-policy](.dev-tools/cmd/verify-security-policy/README.md) | 安全策略判定验证 | 扩展路径守卫与输入过滤规则时 |
-| [verify-build-cache](.dev-tools/cmd/verify-build-cache/README.md) | 云端构建缓存互通核对 | 核对日常 CI 与发版流 Flutter/Go 缓存互通时 |
 | [verify-path-centralization](.dev-tools/cmd/verify-path-centralization/README.md) | 路径与文件名函数化归口 | 持续收口业务存储路径派生时 |
 | [verify-visual-tokens](.dev-tools/cmd/verify-visual-tokens/README.md) | 视觉色号与间距设计令牌化 | 收敛主题色与间距令牌时 |

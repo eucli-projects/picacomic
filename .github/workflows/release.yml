@@ -32,7 +32,8 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Setup Flutter
+      - name: Setup Flutter (with SDK & Pub cache)
+        id: flutter
         uses: subosito/flutter-action@v2
         with:
           flutter-version: '3.47.6'
@@ -40,31 +41,56 @@ jobs:
           cache: true
           cache-key: 'flutter-:os:-:channel:-:version:-:arch:-:hash:'
 
-      - name: Configure Pub cache path
-        shell: pwsh
-        run: |
-          $pubCache = Join-Path $env:RUNNER_TEMP "pub-cache"
-          New-Item -ItemType Directory -Force -Path $pubCache | Out-Null
-          Add-Content -Path $env:GITHUB_ENV -Value "PUB_CACHE=$pubCache"
-
-      - name: Cache Pub dependencies
-        uses: actions/cache@v4
-        with:
-          path: ${{ runner.temp }}\pub-cache
-          key: ${{ runner.os }}-pub-${{ hashFiles('**/pubspec.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-pub-
-
       - name: Setup Node.js
         uses: actions/setup-node@v7
         with:
           node-version: '24'
 
       - name: Setup Go
+        id: setup-go
         uses: actions/setup-go@v7
         with:
           go-version: '^1.24.0'
           cache: false
+
+      - name: Configure Go build cache
+        shell: pwsh
+        run: |
+          $goCache = Join-Path $env:RUNNER_TEMP "go-build-cache"
+          New-Item -ItemType Directory -Force -Path $goCache | Out-Null
+          Add-Content -Path $env:GITHUB_ENV -Value "GOCACHE=$goCache"
+
+      - name: Cache Go build cache
+        uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}\go-build-cache
+          key: ${{ runner.os }}-go-build-${{ steps.setup-go.outputs.go-version }}-${{ hashFiles('.dev-tools/**/*.go', '.dev-tools/go.mod') }}
+          restore-keys: |
+            ${{ runner.os }}-go-build-${{ steps.setup-go.outputs.go-version }}-
+
+      - name: Detect Windows MSVC toolchain fingerprint
+        id: msvc
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsVer = (& $vswhere -latest -products * -property installationVersion).Trim()
+          $installPath = (& $vswhere -latest -products * -property installationPath).Trim()
+          $msvcDir = Get-ChildItem (Join-Path $installPath "VC\Tools\MSVC") -Directory | Sort-Object Name -Descending | Select-Object -First 1 -ExpandProperty Name
+          if (-not $vsVer -or -not $msvcDir) { throw "Failed to detect Visual Studio / MSVC toolchain version" }
+          $fp = "vs$($vsVer.Split('.')[0])-msvc$msvcDir"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "fingerprint=$fp"
+          Write-Host "MSVC toolchain fingerprint: $fp"
+
+      - name: Cache Windows native build
+        uses: actions/cache@v5
+        with:
+          path: |
+            build/windows/x64
+            windows/flutter/ephemeral/*
+            !windows/flutter/ephemeral/.plugin_symlinks
+            .dart_tool/flutter_build
+          key: ${{ runner.os }}-flutter-win-build-${{ steps.flutter.outputs.VERSION }}-${{ steps.msvc.outputs.fingerprint }}-${{ hashFiles('**/pubspec.lock', 'windows/CMakeLists.txt', 'windows/runner/CMakeLists.txt', 'windows/flutter/CMakeLists.txt', 'windows/flutter/generated_plugins.cmake') }}
 
       - name: Install golangci-lint
         uses: golangci/golangci-lint-action@v9

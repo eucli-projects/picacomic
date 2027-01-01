@@ -5,7 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { inflateRawSync } from 'node:zlib'
-import { assertArtifactCovered } from '../build-windows.mjs'
+import { assertArtifactCovered, needsPubGet } from '../build-windows.mjs'
 import {
   buildRuntimeManifest,
   buildV5AppPackage,
@@ -145,33 +145,80 @@ test('bumpSemver and writeAllVersions enforce 3-way version SSOT and reject mism
   }
 })
 
-test('windows/CMakeLists.txt configures MSBuild MAX_PATH and MSVC 14.52 plugin guards', async () => {
+test('windows/CMakeLists.txt configures content-preserving MSBuild MAX_PATH and MSVC 14.52 plugin guards', async () => {
   const cmake = await fs.readFile(path.join(rootDir, 'windows', 'CMakeLists.txt'), 'utf8')
   assert.match(cmake, /Directory\.Build\.targets/)
   assert.match(cmake, /TLogLocation/)
+  assert.match(cmake, /NOT _FW_EXISTING_DIR_BUILD_TARGETS STREQUAL _FW_DIR_BUILD_TARGETS/)
   assert.match(
     cmake,
     /add_compile_definitions\(_SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS\)[\s\S]*include\(flutter\/generated_plugins\.cmake\)/,
   )
 })
 
-test('GitHub workflow files avoid unquoted trailing colons and job-level runner.temp expressions', async () => {
-  const wfDir = path.join(rootDir, '.github', 'workflows')
-  const entries = (await fs.readdir(wfDir)).filter(name => name.endsWith('.yml') || name.endsWith('.yaml'))
-  assert.ok(entries.length >= 3)
-  for (const name of entries) {
-    const content = await fs.readFile(path.join(wfDir, name), 'utf8')
-    assert.doesNotMatch(
-      content,
-      /^\s*cache-key:\s*[^'"\n]*:\s*$/m,
-      `${name} 中以冒号结尾的 cache-key 必须加引号，避免 YAML 解析失败`,
+test('needsPubGet validates lock freshness, metadata files, and resolved plugin symlinks', async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'pica-pubget-'))
+  try {
+    await fs.writeFile(path.join(tmp, 'pubspec.yaml'), 'name: pica_comic\n')
+    await fs.writeFile(path.join(tmp, 'pubspec.lock'), 'packages: {}\n')
+    await fs.mkdir(path.join(tmp, 'windows', 'flutter'), { recursive: true })
+    await fs.writeFile(
+      path.join(tmp, 'windows', 'flutter', 'generated_plugins.cmake'),
+      'list(APPEND FLUTTER_PLUGIN_LIST\n  sample_plugin\n)\nlist(APPEND FLUTTER_FFI_PLUGIN_LIST\n  sample_ffi\n)\n',
     )
-    assert.doesNotMatch(
-      content,
-      /^ {4}env:\r?\n(?: {6}.*\r?\n)*? {6}[A-Z0-9_]+:\s*\$\{\{\s*runner\./m,
-      `${name} 的 job 级 env 不支持 runner.* 上下文，请改由步骤写入 GITHUB_ENV`,
-    )
+    assert.equal(await needsPubGet(tmp), true)
+
+    await fs.mkdir(path.join(tmp, '.dart_tool'), { recursive: true })
+    await fs.writeFile(path.join(tmp, '.dart_tool', 'package_config.json'), '{}')
+    await fs.writeFile(path.join(tmp, '.dart_tool', 'version'), '3.47.6')
+    await fs.writeFile(path.join(tmp, '.flutter-plugins-dependencies'), '{}')
+    await fs.mkdir(path.join(tmp, 'windows', 'flutter', 'ephemeral', '.plugin_symlinks'), { recursive: true })
+
+    // Equal timestamps (same NTFS tick) must conservatively trigger pub get.
+    const now = new Date()
+    for (const rel of [
+      'pubspec.yaml',
+      'pubspec.lock',
+      '.dart_tool/package_config.json',
+      '.dart_tool/version',
+      '.flutter-plugins-dependencies',
+    ]) {
+      await fs.utimes(path.join(tmp, rel), now, now)
+    }
+    assert.equal(await needsPubGet(tmp), true)
+
+    // Strictly newer metadata, but missing plugin symlink targets still requires pub get.
+    const older = new Date(now.getTime() - 5_000)
+    await fs.utimes(path.join(tmp, 'pubspec.yaml'), older, older)
+    await fs.utimes(path.join(tmp, 'pubspec.lock'), older, older)
+    assert.equal(await needsPubGet(tmp), true)
+
+    // Populate both listed plugins' windows/CMakeLists.txt -> now fresh!
+    for (const pluginName of ['sample_plugin', 'sample_ffi']) {
+      const pDir = path.join(tmp, 'windows', 'flutter', 'ephemeral', '.plugin_symlinks', pluginName, 'windows')
+      await fs.mkdir(pDir, { recursive: true })
+      await fs.writeFile(path.join(pDir, 'CMakeLists.txt'), '# ok\n')
+    }
+    assert.equal(await needsPubGet(tmp), false)
+
+    // Removing .flutter-plugins-dependencies invalidates freshness.
+    await fs.rm(path.join(tmp, '.flutter-plugins-dependencies'))
+    assert.equal(await needsPubGet(tmp), true)
+
+    // Restore dependencies file, then bump pubspec.lock -> invalidates freshness.
+    await fs.writeFile(path.join(tmp, '.flutter-plugins-dependencies'), '{}')
+    assert.equal(await needsPubGet(tmp), false)
+    const newer = new Date(now.getTime() + 5_000)
+    await fs.utimes(path.join(tmp, 'pubspec.lock'), newer, newer)
+    assert.equal(await needsPubGet(tmp), true)
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true })
   }
+})
+
+test('build-windows.mjs passes --no-pub to flutter build windows to preserve lockfile enforcement', async () => {
+  const src = await fs.readFile(path.join(rootDir, 'scripts', 'build-windows.mjs'), 'utf8')
+  assert.match(src, /'build',\s*'windows',\s*BUILD_FLAG_BY_PROFILE\[profile\],\s*'--no-pub'/)
 })
 
 test('flat portable upgrade preserves user-data/webview2/window-bounds, produces reproducible verified ZIP, and rolls back on collision', async () => {

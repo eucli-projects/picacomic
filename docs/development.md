@@ -21,7 +21,7 @@ Windows 打包产物采用 FastWindow 扁平自包含便携包布局，应用本
 
 | 动作 | 用途 |
 | --- | --- |
-| `verify-static` | Go 静态门禁 + Dart 分析（`lib/fast_window`/`test/fast_window` 严检及集成入口文件）+ 密钥三态扫描 + `edm` 文档门禁 + 通用基线原子 + 测试体系元自检 + 三处版本一致性检查 |
+| `verify-static` | Go 静态门禁 + Dart 分析（`lib/fast_window`/`test/fast_window` 严检及集成入口文件）+ 密钥三态扫描 + `edm` 文档门禁 + 通用基线原子 + 云端构建缓存互通门禁（`verify-build-cache`）+ 测试体系元自检 + 三处版本一致性检查 |
 | `verify-unit` | 全量 Flutter/Dart 单测 + 打包脚本单测 + 实机隔离工具单测 + `.dev-tools` Go 底座单测 |
 | `verify-fast` | 本机快速闭环（`verify-static` → `verify-unit`） |
 | `package` | 编译 Windows Release、校验构建产物覆盖、装配扁平便携目录并生成商店基础包 ZIP |
@@ -29,8 +29,12 @@ Windows 打包产物采用 FastWindow 扁平自包含便携包布局，应用本
 | `verify-all` | 默认经 `ci-route` 路由至云端 CI 执行全量验收（`verify-all-local` 为本机兜底） |
 | `version-check` | 校验 `release.json`、`pubspec.yaml`、`lib/foundation/def.dart` 三处版本号一致 |
 
-## 云端 CI 与三层自包含发布
+## 云端 CI、三层缓存互通与三层自包含发布
 
 - **文档门禁（`.github/workflows/doc-check.yml`）**：秒级复用 `reusable-doc-check.yml`。
 - **Windows CI（`.github/workflows/ci.yml`）**：在 `windows-latest` 执行 `verify-static` → `verify-unit` → `package` → `verify-instances-local`（纯 `**/*.md` 改动自动跳过）。
-- **三层云端发布（`.github/workflows/release.yml`）**：仅手动触发 `workflow_dispatch`（默认 `dry_run: true`），构建 `fw-app-raw` 原始包后经 `workflow_call` 交由 `eucli-projects/fast-window-release-workflows/.github/workflows/release-fw-app.yml@main` 完成商店包封装、离线验收、GitHub Release 上传与 `catalog.json` 原子更新。
+- **三层同仓共享缓存（由 `verify-build-cache` 静态门禁强制校验）**：日常 CI 与发版工作流共享完全一致的三层缓存键（不混入 job/workflow 名）：
+  1. Flutter SDK 与 Pub 依赖缓存（由 `subosito/flutter-action@v2` 统一维护）；
+  2. Go 底座编译缓存（`GOCACHE`，按真实 Go 版本与 `.dev-tools/**/*.go`、`go.mod` 指纹）；
+  3. Windows 原生 C++ 构建缓存（`build/windows/x64`、`windows/flutter/ephemeral/*` 排除 `.plugin_symlinks` 及 `.dart_tool/flutter_build`，按 Flutter 版本、MSVC 工具链指纹、`**/pubspec.lock` 与全部 Windows CMake 清单精确匹配；未改动原生插件与工具链时直接跳过 13 颗原生插件编译）。
+- **三层云端发布（`.github/workflows/release.yml`）**：仅手动触发 `workflow_dispatch`（默认 `dry_run: true`），复用上述全部共享缓存构建 `fw-app-raw` 原始包后经 `workflow_call` 交由 `eucli-projects/fast-window-release-workflows/.github/workflows/release-fw-app.yml@main` 完成商店包封装、离线验收、GitHub Release 上传与 `catalog.json` 原子更新。
