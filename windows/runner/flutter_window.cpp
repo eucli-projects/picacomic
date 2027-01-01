@@ -139,6 +139,9 @@ bool FlutterWindow::OnCreate() {
     
     SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
+    fw_shell_bridge_ = std::make_unique<FwShellBridge>(
+        GetHandle(), flutter_controller_->engine()->messenger());
+
     flutter_controller_->engine()->SetNextFrameCallback([&]() {
         //this->Show();
     });
@@ -147,6 +150,10 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  if (fw_shell_bridge_) {
+    fw_shell_bridge_->RemoveTray();
+    fw_shell_bridge_.reset();
+  }
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
   }
@@ -175,6 +182,13 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
     else if (button == XBUTTON2 && message == 528)
     {
         mouse_side_button_listener(1);
+    }
+    if (fw_shell_bridge_) {
+        std::optional<LRESULT> fw_result =
+            fw_shell_bridge_->HandleWindowMessage(hwnd, message, wparam, lparam);
+        if (fw_result) {
+          return *fw_result;
+        }
     }
     if (flutter_controller_) {
         std::optional<LRESULT> result =

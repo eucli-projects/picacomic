@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import 'package:pica_comic/components/components.dart';
+import 'package:pica_comic/fast_window/fw_runtime.dart';
 import 'package:pica_comic/foundation/app.dart';
 import 'package:pica_comic/foundation/ui_mode.dart';
 import 'package:pica_comic/network/http_client.dart';
@@ -234,7 +235,7 @@ class DesktopWebview {
   void open() async {
     _webview = await WebviewWindow.create(configuration: CreateConfiguration(
       useWindowPositionAndSize: true,
-      userDataFolderWindows: "${App.dataPath}\\webview",
+      userDataFolderWindows: FwDesktopRuntime.current?.webviewDataDir ?? "${App.dataPath}\\webview",
       title: "webview",
       proxy: proxyHttpOverrides?.proxyStr,
     ));
