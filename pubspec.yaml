@@ -143,6 +143,11 @@ flutter:
     - assets/translation.json
     - assets/init.js
     - assets/tags_tw.json
+
+  fonts:
+    - family: font
+      fonts:
+        - asset: fonts/NotoSansSC-Regular.ttf
   # For details regarding adding assets from package dependencies, see
   # https://flutter.dev/assets-and-images/#from-packages
 

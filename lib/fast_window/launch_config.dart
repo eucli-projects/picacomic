@@ -62,6 +62,7 @@ class LaunchConfig {
   static const Set<String> _allowedFileKeys = {'instance', 'dataDir'};
   static final RegExp _validInstancePattern = RegExp(r'^[A-Za-z0-9][A-Za-z0-9._-]*$');
   static final RegExp _windowsAbsPathPattern = RegExp(r'^[A-Za-z]:[\\/]');
+  static final RegExp _windowsUncPathPattern = RegExp(r'^\\\\[^\\/\s]+\\[^\\/\s]+');
 
   final String exeDir;
   final _ResolvedOverride<String>? _instance;
@@ -285,10 +286,15 @@ class LaunchConfig {
     return _trimTrailingSeparator(trimmed);
   }
 
-  static bool _isAbsolutePath(String path) {
-    if (path.startsWith('/') || path.startsWith(r'\\')) return true;
-    return _windowsAbsPathPattern.hasMatch(path);
+  static bool isAbsolutePathForPlatform(String path, {bool? isWindows}) {
+    final windows = isWindows ?? Platform.isWindows;
+    if (windows) {
+      return _windowsAbsPathPattern.hasMatch(path) || _windowsUncPathPattern.hasMatch(path);
+    }
+    return path.startsWith('/');
   }
+
+  static bool _isAbsolutePath(String path) => isAbsolutePathForPlatform(path);
 
   static String _trimTrailingSeparator(String path) {
     var out = path;

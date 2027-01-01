@@ -21,8 +21,8 @@ Windows 打包产物采用 FastWindow 扁平自包含便携包布局，应用本
 
 | 动作 | 用途 |
 | --- | --- |
-| `verify-static` | Go 静态门禁 + Dart 分析（`lib/fast_window`/`test/fast_window`）+ 密钥三态扫描 + `edm` 文档门禁 + 通用基线原子 + 测试体系元自检 + 三处版本一致性检查 |
-| `verify-unit` | 全量 Flutter/Dart 单测 + 打包脚本单测 + `.dev-tools` Go 底座单测 |
+| `verify-static` | Go 静态门禁 + Dart 分析（`lib/fast_window`/`test/fast_window` 严检及集成入口文件）+ 密钥三态扫描 + `edm` 文档门禁 + 通用基线原子 + 测试体系元自检 + 三处版本一致性检查 |
+| `verify-unit` | 全量 Flutter/Dart 单测 + 打包脚本单测 + 实机隔离工具单测 + `.dev-tools` Go 底座单测 |
 | `verify-fast` | 本机快速闭环（`verify-static` → `verify-unit`） |
 | `package` | 编译 Windows Release、校验构建产物覆盖、装配扁平便携目录并生成商店基础包 ZIP |
 | `verify-instances-local` | 本机实机验收：底座隔离/造数/可复现/基准 + 真实 `pica_comic.exe` 沙箱隔离与控制协议自检 + 定制占位提示 |

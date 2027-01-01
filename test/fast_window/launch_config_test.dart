@@ -98,14 +98,34 @@ void main() {
       expect(cliWins.activeOverrides[1].source, LaunchOverrideSource.cli);
     });
 
+    test('loadFileFromDir reads UTF-8 BOM launch.local.json and rejects malformed file', () async {
+      final tmp = await Directory.systemTemp.createTemp('pica-launch-file-');
+      addTearDown(() => tmp.delete(recursive: true));
+
+      expect(LaunchConfig.loadFileFromDir(tmp.path).hasOverrides, isFalse);
+
+      final file = File('${tmp.path}${Platform.pathSeparator}${LaunchConfig.launchConfigFileName}');
+      final targetDir = absPath('bom-dir');
+      file.writeAsStringSync('\uFEFF{"instance":"bom-1","dataDir":${_jsonStr(targetDir)}}');
+      final loaded = LaunchConfig.loadFileFromDir(tmp.path);
+      expect(loaded.instance, 'bom-1');
+      expect(loaded.dataDirOverride, targetDir);
+
+      file.writeAsStringSync('{corrupt');
+      expect(() => LaunchConfig.loadFileFromDir(tmp.path), throwsFormatException);
+    });
+
     test('fails fast on invalid CLI, Env, or launch.local.json overrides without silent fallback', () {
       final exeDir = absPath('app');
 
       expect(() => LaunchConfig.parseJson('{"instance":""}'), throwsFormatException);
+      expect(() => LaunchConfig.parseJson('{"instance":123}'), throwsFormatException);
+      expect(() => LaunchConfig.parseJson('{"dataDir":123}'), throwsFormatException);
       expect(() => LaunchConfig.parseJson('{"instance":"../prod"}'), throwsFormatException);
       expect(() => LaunchConfig.parseJson('{"dataDir":"relative/path"}'), throwsFormatException);
       expect(() => LaunchConfig.parseJson('{"unknownField":1}'), throwsFormatException);
       expect(() => LaunchConfig.parseJson('not-json'), throwsFormatException);
+      expect(() => LaunchConfig.parseJson('[1,2,3]'), throwsFormatException);
 
       expect(
         () => LaunchConfig.resolve(
@@ -134,25 +154,56 @@ void main() {
         ),
         throwsFormatException,
       );
+      expect(
+        () => LaunchConfig.resolve(
+          exeDir: exeDir,
+          fileConfig: const LaunchConfig.empty(),
+          env: {LaunchConfig.envDataDir: 'relative/env-dir'},
+          cliArgs: const [],
+        ),
+        throwsFormatException,
+      );
+
+      // Windows absolute path strictness: drive-relative /foo and bare \\ rejected.
+      expect(LaunchConfig.isAbsolutePathForPlatform(r'C:\data', isWindows: true), isTrue);
+      expect(LaunchConfig.isAbsolutePathForPlatform(r'\\server\share\dir', isWindows: true), isTrue);
+      expect(LaunchConfig.isAbsolutePathForPlatform('/foo', isWindows: true), isFalse);
+      expect(LaunchConfig.isAbsolutePathForPlatform(r'\\', isWindows: true), isFalse);
+      expect(LaunchConfig.isAbsolutePathForPlatform('/foo', isWindows: false), isTrue);
     });
 
-    test('keeps single-instance state inside isolated instance root when dataDir is overridden', () {
+    test('resolves single-instance path inside isolated root or default registered-apps dir', () {
       final exeDir = absPath('app');
       final isoDir = absPath('iso-a');
-      final config = LaunchConfig.resolve(
+      final isolated = LaunchConfig.resolve(
         exeDir: exeDir,
         fileConfig: const LaunchConfig.empty(),
         env: const {},
         cliArgs: ['--instance=iso-a', '--data-dir', isoDir],
       );
-
       expect(
-        config.singleInstanceStatePath(
+        isolated.singleInstanceStatePath(
           desktopIdentifier: 'com.fastwindow.picacomic.iso-a',
           env: const {'LOCALAPPDATA': r'C:\Users\fake\AppData\Local'},
         ),
         '$isoDir${Platform.pathSeparator}${LaunchConfig.singleInstanceFileName}',
       );
+
+      final defaultCfg = LaunchConfig.resolve(
+        exeDir: exeDir,
+        fileConfig: const LaunchConfig.empty(),
+        env: const {},
+        cliArgs: const [],
+      );
+      final defaultStatePath = defaultCfg.singleInstanceStatePath(
+        desktopIdentifier: 'com.fastwindow.picacomic',
+        env: const {
+          'LOCALAPPDATA': r'C:\Users\fake\AppData\Local',
+          'XDG_RUNTIME_DIR': '/run/user/1000',
+        },
+      );
+      expect(defaultStatePath, endsWith(LaunchConfig.singleInstanceFileName));
+      expect(defaultStatePath, contains('com.fastwindow.picacomic'));
     });
   });
 }

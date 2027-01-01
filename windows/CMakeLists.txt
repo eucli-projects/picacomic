@@ -100,3 +100,15 @@ install(DIRECTORY "${PROJECT_BUILD_DIR}/${FLUTTER_ASSET_DIR_NAME}"
 install(FILES "${AOT_LIBRARY}" DESTINATION "${INSTALL_BUNDLE_DATA_DIR}"
   CONFIGURATIONS Profile;Release
   COMPONENT Runtime)
+
+# Shorten Visual Studio MSBuild tlog/state paths under build/windows/x64/ to prevent
+# Windows 260-char MAX_PATH failures (MSB3491) in nested multi-branch worktrees.
+file(WRITE "${CMAKE_BINARY_DIR}/Directory.Build.targets" [=[
+<Project>
+  <PropertyGroup>
+    <TLogLocation>$(IntDir)t\</TLogLocation>
+    <LastBuildState>$(TLogLocation)s.lbs</LastBuildState>
+    <LastBuildUnsuccessful>$(TLogLocation)u.lbu</LastBuildUnsuccessful>
+  </PropertyGroup>
+</Project>
+]=])

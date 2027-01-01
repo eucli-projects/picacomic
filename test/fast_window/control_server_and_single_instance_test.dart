@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -8,7 +9,7 @@ import 'package:pica_comic/fast_window/single_instance.dart';
 
 void main() {
   group('FwControlServer', () {
-    test('announces ready line, validates method/path/token, and dispatches actions', () async {
+    test('announces ready line, validates method/path/token/body, and dispatches actions', () async {
       final announced = <String>[];
       final received = <(String, String?)>[];
 
@@ -24,6 +25,9 @@ void main() {
         onAction: (action, command) async {
           if (action == 'bad') {
             throw const FwControlActionException('未知窗口指令: bad');
+          }
+          if (action == 'boom') {
+            throw StateError('simulated internal error');
           }
           received.add((action, command));
         },
@@ -56,6 +60,13 @@ void main() {
       expect(getRes.statusCode, 405);
       await getRes.drain<void>();
 
+      // 401 on missing token header
+      final missingTokReq = await client.postUrl(Uri.parse('${server.endpoint.url}/control'));
+      missingTokReq.write(jsonEncode({'action': 'show'}));
+      final missingTokRes = await missingTokReq.close();
+      expect(missingTokRes.statusCode, 401);
+      await missingTokRes.drain<void>();
+
       // 401 on wrong token
       final unauthReq = await client.postUrl(Uri.parse('${server.endpoint.url}/control'));
       unauthReq.headers.set('X-FW-Control-Token', 'wrong-token');
@@ -63,6 +74,30 @@ void main() {
       final unauthRes = await unauthReq.close();
       expect(unauthRes.statusCode, 401);
       await unauthRes.drain<void>();
+
+      // 400 on malformed JSON
+      final badJsonReq = await client.postUrl(Uri.parse('${server.endpoint.url}/control'));
+      badJsonReq.headers.set('X-FW-Control-Token', server.endpoint.token);
+      badJsonReq.write('{not-json');
+      final badJsonRes = await badJsonReq.close();
+      expect(badJsonRes.statusCode, 400);
+      await badJsonRes.drain<void>();
+
+      // 500 on unexpected handler error without crashing server
+      final boomReq = await client.postUrl(Uri.parse('${server.endpoint.url}/control'));
+      boomReq.headers.set('X-FW-Control-Token', server.endpoint.token);
+      boomReq.write(jsonEncode({'action': 'boom'}));
+      final boomRes = await boomReq.close();
+      expect(boomRes.statusCode, 500);
+      await boomRes.drain<void>();
+
+      // Empty body defaults to 'show'
+      final emptyReq = await client.postUrl(Uri.parse('${server.endpoint.url}/control'));
+      emptyReq.headers.set('X-FW-Control-Token', server.endpoint.token);
+      final emptyRes = await emptyReq.close();
+      expect(emptyRes.statusCode, 200);
+      await emptyRes.drain<void>();
+      expect(received.last, ('show', null));
 
       // 200 on describeCapabilities & describeHostShortcuts
       final capReq = await client.postUrl(Uri.parse('${server.endpoint.url}/control'));
@@ -82,7 +117,7 @@ void main() {
       final scBody = jsonDecode(await utf8.decodeStream(scRes)) as Map<String, dynamic>;
       expect((scBody['hostShortcuts'] as List).length, 1);
 
-      // 200 on show with command
+      // 200 on show with command, plus mismatch checks on postControlRequest
       final ok = await postControlRequest(
         addr: server.endpoint.addr,
         token: server.endpoint.token,
@@ -92,7 +127,28 @@ void main() {
         expectedServerId: 'fw-control',
       );
       expect(ok, isTrue);
-      expect(received, [('show', 'open')]);
+      expect(received.last, ('show', 'open'));
+
+      expect(
+        await postControlRequest(
+          addr: server.endpoint.addr,
+          token: server.endpoint.token,
+          action: 'show',
+          expectedAppId: 'other-app',
+          expectedServerId: 'fw-control',
+        ),
+        isFalse,
+      );
+      expect(
+        await postControlRequest(
+          addr: server.endpoint.addr,
+          token: server.endpoint.token,
+          action: 'show',
+          expectedAppId: 'picacomic',
+          expectedServerId: 'other-server',
+        ),
+        isFalse,
+      );
 
       // 400 on unknown action
       final badReq = await client.postUrl(Uri.parse('${server.endpoint.url}/control'));
@@ -102,10 +158,40 @@ void main() {
       expect(badRes.statusCode, 400);
       await badRes.drain<void>();
     });
+
+    test('POST /control close flushes HTTP 200 BEFORE handler tears down server', () async {
+      late FwControlServer server;
+      final closedCompleter = Completer<void>();
+
+      server = await FwControlServer.start(
+        appId: 'picacomic',
+        serverId: 'fw-control',
+        tokenPrefix: 'pica-close',
+        announceToStdout: false,
+        stdoutWriter: (_) {},
+        onAction: (action, command) async {
+          if (action == 'close') {
+            await server.close();
+            if (!closedCompleter.isCompleted) closedCompleter.complete();
+          }
+        },
+      );
+      addTearDown(server.close);
+
+      final ok = await postControlRequest(
+        addr: server.endpoint.addr,
+        token: server.endpoint.token,
+        action: 'close',
+        expectedAppId: 'picacomic',
+        expectedServerId: 'fw-control',
+      );
+      expect(ok, isTrue);
+      await closedCompleter.future.timeout(const Duration(seconds: 2));
+    });
   });
 
   group('SingleInstanceManager', () {
-    test('forwards second launch to live instance and cleans stale state files', () async {
+    test('forwards actions by mode, rejects SSRF/stale/mismatched state, and cleans up', () async {
       final tmp = await Directory.systemTemp.createTemp('pica-single-inst-');
       addTearDown(() => tmp.delete(recursive: true));
 
@@ -128,23 +214,91 @@ void main() {
       );
       expect(File(statePath).existsSync(), isTrue);
 
-      // Second instance forwards to primary and gets true.
       final second = SingleInstanceManager(
         appId: 'picacomic',
         desktopIdentifier: desktopId,
         stateFilePath: statePath,
       );
-      final forwarded = await second.forwardToExisting(
-        const FwArgs(launched: false, action: 'toggle', mode: 'default', command: 'open'),
-      );
-      expect(forwarded, isTrue);
-      expect(received, [('show', 'open')]);
 
-      // Shutdown cleans state file.
+      // Standalone toggle/close map to show; hide maps to hide; host close maps to close.
+      expect(
+        await second.forwardToExisting(
+          const FwArgs(launched: false, action: 'toggle', mode: 'default', command: 'open'),
+        ),
+        isTrue,
+      );
+      expect(received.last, ('show', 'open'));
+
+      expect(
+        await second.forwardToExisting(
+          const FwArgs(launched: false, action: 'close', mode: 'default'),
+        ),
+        isTrue,
+      );
+      expect(received.last, ('show', null));
+
+      expect(
+        await second.forwardToExisting(
+          const FwArgs(launched: true, action: 'hide', mode: 'default'),
+        ),
+        isTrue,
+      );
+      expect(received.last, ('hide', null));
+
+      expect(
+        await second.forwardToExisting(
+          const FwArgs(launched: true, action: 'close', mode: 'default'),
+        ),
+        isTrue,
+      );
+      // Give deferred close handler a tick to run.
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(received.last, ('close', null));
+
+      // Cross desktopIdentifier rejects and cleans state if pointing at same file.
       await manager.dispose();
       expect(File(statePath).existsSync(), isFalse);
 
-      // Stale state pointing to closed port is auto-cleaned and returns false.
+      // Reject non-loopback addr (SSRF guard) and remove dirty state file.
+      File(statePath).writeAsStringSync(jsonEncode({
+        'appId': 'picacomic',
+        'desktopIdentifier': desktopId,
+        'serverId': 'single-instance',
+        'addr': '192.168.1.10:8080',
+        'token': 'evil',
+        'pid': 1234,
+        'updatedAt': DateTime.now().millisecondsSinceEpoch,
+      }));
+      expect(await second.forwardToExisting(const FwArgs.defaults()), isFalse);
+      expect(File(statePath).existsSync(), isFalse);
+
+      // Reject expired (>12h) state file.
+      File(statePath).writeAsStringSync(jsonEncode({
+        'appId': 'picacomic',
+        'desktopIdentifier': desktopId,
+        'serverId': 'single-instance',
+        'addr': '127.0.0.1:45678',
+        'token': 'old',
+        'pid': 1234,
+        'updatedAt': DateTime.now().millisecondsSinceEpoch - kSingleInstanceMaxAgeMs - 60000,
+      }));
+      expect(await second.forwardToExisting(const FwArgs.defaults()), isFalse);
+      expect(File(statePath).existsSync(), isFalse);
+
+      // Reject mismatched desktopIdentifier.
+      File(statePath).writeAsStringSync(jsonEncode({
+        'appId': 'picacomic',
+        'desktopIdentifier': 'com.fastwindow.picacomic.other',
+        'serverId': 'single-instance',
+        'addr': '127.0.0.1:45678',
+        'token': 'other',
+        'pid': 1234,
+        'updatedAt': DateTime.now().millisecondsSinceEpoch,
+      }));
+      expect(await second.forwardToExisting(const FwArgs.defaults()), isFalse);
+      expect(File(statePath).existsSync(), isFalse);
+
+      // Stale state pointing to closed loopback port is auto-cleaned and returns false.
       File(statePath).writeAsStringSync(jsonEncode({
         'appId': 'picacomic',
         'desktopIdentifier': desktopId,

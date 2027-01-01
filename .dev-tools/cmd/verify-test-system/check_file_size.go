@@ -25,6 +25,7 @@ var sizeCheckSkipDirs = map[string]bool{
 	"dist":                 true,
 	"dist-app":             true,
 	"build":                true,
+	"ephemeral":            true,
 	"out":                  true,
 	"coverage":             true,
 	".tmp":                 true,

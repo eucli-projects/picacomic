@@ -387,7 +387,7 @@ func checkRepoHygieneWalk(absRoot string) []toolutil.Finding {
 				FixHint: "测试样本请改由造数代码生成；合法随包资产请放入带 * -text 锁的资产目录",
 			})
 		}
-		if isTextInspectable(ext, lowerBase) && lowerBase != "flutter_export_environment.sh" {
+		if isTextInspectable(ext, lowerBase) && relSlash != "ios/Flutter/flutter_export_environment.sh" {
 			findings = append(findings, inspectTextHygiene(p, relSlash)...)
 		}
 		return nil
@@ -405,7 +405,7 @@ func isTextInspectable(ext, lowerBase string) bool {
 		return true
 	}
 	switch ext {
-	case ".go", ".md", ".json", ".toml", ".yml", ".yaml", ".sh", ".ps1", ".ts", ".tsx", ".mjs", ".js", ".py", ".rs":
+	case ".go", ".md", ".json", ".toml", ".yml", ".yaml", ".sh", ".ps1", ".ts", ".tsx", ".mjs", ".js", ".py", ".rs", ".dart", ".cpp", ".h":
 		return true
 	default:
 		return false
@@ -419,7 +419,10 @@ func inspectTextHygiene(absPath, relSlash string) []toolutil.Finding {
 	}
 	var findings []toolutil.Finding
 	isMetaTest := strings.HasSuffix(relSlash, "_test.go") && strings.Contains(relSlash, "verify-test-system")
-	isTestFile := strings.HasSuffix(relSlash, "_test.go") || strings.HasSuffix(relSlash, ".test.mjs") || strings.HasSuffix(relSlash, ".test.ts")
+	isTestFile := strings.HasSuffix(relSlash, "_test.go") ||
+		strings.HasSuffix(relSlash, "_test.dart") ||
+		strings.HasSuffix(relSlash, ".test.mjs") ||
+		strings.HasSuffix(relSlash, ".test.ts")
 
 	for idx, line := range strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n") {
 		lineNo := idx + 1

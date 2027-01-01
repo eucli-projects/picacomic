@@ -35,6 +35,8 @@
 | [跨平台动作执行器 (`run-actions`)](.dev-tools/cmd/run-actions/README.md) | 读取 `eucli-run.json` 顺序或有界并行编排动作并透传退出码 | 维护分层验证入口时 |
 | [云端 CI 路由器 (`ci-route`)](.dev-tools/cmd/ci-route/README.md) | 将 `verify-all` / `verify-instances` 默认路由云端 CI 并保留 `*-local` 本机兜底 | 排查云端验证路由或离线兜底时 |
 | [测试数据生成器 (`eucli-testdata`)](.dev-tools/cmd/eucli-testdata/README.md) | 确定性外部目录测试数据生成器（`list` / `generate` / `clean`） | 准备隔离测试数据时 |
+| [应用验证工具总目录 (`general-verification-tools/`)](.dev-tools/general-verification-tools/README.md) | 面向真实桌面产物的应用级黑盒验证原子集合 | 扩展或查阅实机验收工具时 |
+| [真实双开隔离自检 (`verify-app-isolation`)](.dev-tools/general-verification-tools/verify-app-isolation/README.md) | 拉起真实 `pica_comic.exe` 双实例验收 `user-data/`、单实例转发、优先级与控制协议 | 本地或 Windows CI 执行真机隔离验收时 |
 
 ### 三、基础底座验证原子（`eucli-test-base@0.10.1`）
 
@@ -62,7 +64,6 @@
 | [verify-extension-install](.dev-tools/cmd/verify-extension-install/README.md) | 扩展安装与破包拦截 | 强化自定义 JS 漫画源导入校验时 |
 | [verify-subprocess-safety](.dev-tools/cmd/verify-subprocess-safety/README.md) | 子进程限流与进程树安全终止 | 业务派生外部子进程需防洪与清扫时 |
 | [verify-security-policy](.dev-tools/cmd/verify-security-policy/README.md) | 安全策略判定验证 | 扩展路径守卫与输入过滤规则时 |
-| [verify-frontend-governance](.dev-tools/cmd/verify-frontend-governance/README.md) | 客户端界面治理与状态刷新 | 扩展 Flutter 界面刷新与无回归门禁时 |
 | [verify-build-cache](.dev-tools/cmd/verify-build-cache/README.md) | 云端构建缓存互通核对 | 核对日常 CI 与发版流 Flutter/Go 缓存互通时 |
 | [verify-path-centralization](.dev-tools/cmd/verify-path-centralization/README.md) | 路径与文件名函数化归口 | 持续收口业务存储路径派生时 |
 | [verify-visual-tokens](.dev-tools/cmd/verify-visual-tokens/README.md) | 视觉色号与间距设计令牌化 | 收敛主题色与间距令牌时 |

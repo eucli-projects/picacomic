@@ -3,11 +3,12 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
 import 'package:pica_comic/fast_window/portable_storage.dart';
+import 'package:shared_preferences_platform_interface/shared_preferences_platform_interface.dart';
 import 'package:shared_preferences_platform_interface/types.dart';
 
 void main() {
   group('PortablePathProviderPlatform', () {
-    test('routes all paths inside user-data directory and creates them', () async {
+    test('routes all paths including library inside user-data directory and creates them', () async {
       final tmp = await Directory.systemTemp.createTemp('pica-portable-paths-');
       addTearDown(() => tmp.delete(recursive: true));
 
@@ -19,22 +20,41 @@ void main() {
       final temp = await provider.getTemporaryPath();
       final docs = await provider.getApplicationDocumentsPath();
       final downloads = await provider.getDownloadsPath();
+      final library = await provider.getLibraryPath();
 
       expect(support, userDataDir);
       expect(cache, '$userDataDir${Platform.pathSeparator}cache');
       expect(temp, '$userDataDir${Platform.pathSeparator}temp');
       expect(docs, '$userDataDir${Platform.pathSeparator}documents');
       expect(downloads, '$userDataDir${Platform.pathSeparator}downloads');
+      expect(library, '$userDataDir${Platform.pathSeparator}library');
 
-      for (final dirPath in [support!, cache!, temp!, docs!, downloads!]) {
+      for (final dirPath in [support!, cache!, temp!, docs!, downloads!, library!]) {
         expect(Directory(dirPath).existsSync(), isTrue);
       }
       expect(provider, isA<PathProviderPlatform>());
     });
+
+    test('installPortableStorage binds both platform singletons into target user-data dir', () async {
+      final tmp = await Directory.systemTemp.createTemp('pica-install-storage-');
+      final prevPathProvider = PathProviderPlatform.instance;
+      final prevPrefsStore = SharedPreferencesStorePlatform.instance;
+      addTearDown(() async {
+        PathProviderPlatform.instance = prevPathProvider;
+        SharedPreferencesStorePlatform.instance = prevPrefsStore;
+        await tmp.delete(recursive: true);
+      });
+
+      final userDataDir = '${tmp.path}${Platform.pathSeparator}user-data';
+      installPortableStorage(userDataDir);
+      expect(PathProviderPlatform.instance, isA<PortablePathProviderPlatform>());
+      expect(SharedPreferencesStorePlatform.instance, isA<PortableSharedPreferencesStore>());
+      expect(await PathProviderPlatform.instance.getApplicationSupportPath(), userDataDir);
+    });
   });
 
   group('PortableSharedPreferencesStore', () {
-    test('persists typed values atomically in user-data/shared_preferences.json', () async {
+    test('persists typed values, clears only flutter. prefix on clear(), and fails fast on corrupt JSON', () async {
       final tmp = await Directory.systemTemp.createTemp('pica-portable-prefs-');
       addTearDown(() => tmp.delete(recursive: true));
 
@@ -77,6 +97,19 @@ void main() {
 
       await reloaded.remove('flutter.name');
       expect((await reloaded.getAll()).containsKey('flutter.name'), isFalse);
+
+      // clear() only removes flutter.* keys and leaves custom.* intact.
+      await reloaded.clear();
+      expect(await reloaded.getAll(), isEmpty);
+      final customOnly = await reloaded.getAllWithParameters(
+        GetAllParameters(filter: PreferencesFilter(prefix: 'custom.')),
+      );
+      expect(customOnly['custom.other'], 'keep');
+
+      // Corrupt shared_preferences.json fails fast rather than silently swallowing corruption.
+      prefsFile.writeAsStringSync('{corrupt-json');
+      final corruptStore = PortableSharedPreferencesStore(userDataDir);
+      await expectLater(corruptStore.getAll(), throwsFormatException);
     });
   });
 }

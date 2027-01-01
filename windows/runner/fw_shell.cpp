@@ -12,6 +12,7 @@
 namespace {
 
 constexpr UINT kTrayCallbackMessage = WM_APP + 101;
+constexpr UINT kDestroyWindowMessage = WM_APP + 102;
 constexpr UINT kTrayIconId = 1;
 constexpr UINT kMenuIdShow = 1001;
 constexpr UINT kMenuIdQuit = 1002;
@@ -65,7 +66,8 @@ void WriteStdoutLineNative(const std::string& line) {
   if (h_out == nullptr || h_out == INVALID_HANDLE_VALUE) {
     return;
   }
-  if (::GetFileType(h_out) == FILE_TYPE_UNKNOWN) {
+  const DWORD file_type = ::GetFileType(h_out);
+  if (file_type == FILE_TYPE_UNKNOWN) {
     return;
   }
   std::string payload = line;
@@ -81,7 +83,9 @@ void WriteStdoutLineNative(const std::string& line) {
     }
     total_written += written;
   }
-  ::FlushFileBuffers(h_out);
+  if (file_type == FILE_TYPE_DISK) {
+    ::FlushFileBuffers(h_out);
+  }
 }
 
 struct MonitorEntry {
@@ -115,7 +119,8 @@ BOOL CALLBACK EnumMonitorProc(HMONITOR monitor, HDC, LPRECT, LPARAM data) {
 }  // namespace
 
 FwShellBridge::FwShellBridge(HWND hwnd, flutter::BinaryMessenger* messenger)
-    : hwnd_(hwnd) {
+    : hwnd_(hwnd),
+      taskbar_created_message_(::RegisterWindowMessageW(L"TaskbarCreated")) {
   channel_ = std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
       messenger, "com.fastwindow.picacomic/shell",
       &flutter::StandardMethodCodec::GetInstance());
@@ -126,6 +131,7 @@ FwShellBridge::FwShellBridge(HWND hwnd, flutter::BinaryMessenger* messenger)
 }
 
 FwShellBridge::~FwShellBridge() {
+  *alive_ = false;
   RemoveTray();
   if (channel_) {
     channel_->SetMethodCallHandler(nullptr);
@@ -208,8 +214,10 @@ void FwShellBridge::HandleMethodCall(
   }
 
   if (method == "hideOffscreenNoAnim") {
-    ::SetWindowPos(hwnd_, nullptr, kOffscreenCoord, kOffscreenCoord, 0, 0,
-                   SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    if (!::IsZoomed(hwnd_)) {
+      ::SetWindowPos(hwnd_, nullptr, kOffscreenCoord, kOffscreenCoord, 0, 0,
+                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
     ::ShowWindow(hwnd_, SW_HIDE);
     result->Success();
     return;
@@ -220,13 +228,46 @@ void FwShellBridge::HandleMethodCall(
     if (const auto* map = AsMap(call.arguments())) {
       maximize = ReadBoolField(*map, "maximize").value_or(false);
     }
-    if (::IsIconic(hwnd_)) {
+    if (maximize) {
+      ::ShowWindow(hwnd_, SW_SHOWMAXIMIZED);
+    } else if (::IsIconic(hwnd_) || ::IsZoomed(hwnd_)) {
       ::ShowWindow(hwnd_, SW_RESTORE);
     } else {
-      ::ShowWindow(hwnd_, maximize ? SW_SHOWMAXIMIZED : SW_SHOW);
+      ::ShowWindow(hwnd_, SW_SHOW);
     }
     ::SetForegroundWindow(hwnd_);
-    ::SetFocus(hwnd_);
+    HWND child = ::GetWindow(hwnd_, GW_CHILD);
+    ::SetFocus(child ? child : hwnd_);
+    result->Success();
+    return;
+  }
+
+  if (method == "setAlwaysOnTop") {
+    bool on_top = false;
+    if (const auto* map = AsMap(call.arguments())) {
+      on_top = ReadBoolField(*map, "value").value_or(false);
+    }
+    ::SetWindowPos(hwnd_, on_top ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
+                   SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    result->Success();
+    return;
+  }
+
+  if (method == "setSkipTaskbar") {
+    bool skip = false;
+    if (const auto* map = AsMap(call.arguments())) {
+      skip = ReadBoolField(*map, "value").value_or(false);
+    }
+    LONG_PTR ex_style = ::GetWindowLongPtrW(hwnd_, GWL_EXSTYLE);
+    if (skip) {
+      ex_style = (ex_style | WS_EX_TOOLWINDOW) & ~WS_EX_APPWINDOW;
+    } else {
+      ex_style = (ex_style & ~WS_EX_TOOLWINDOW) | WS_EX_APPWINDOW;
+    }
+    ::SetWindowLongPtrW(hwnd_, GWL_EXSTYLE, ex_style);
+    ::SetWindowPos(hwnd_, nullptr, 0, 0, 0, 0,
+                   SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
+                       SWP_FRAMECHANGED);
     result->Success();
     return;
   }
@@ -237,7 +278,14 @@ void FwShellBridge::HandleMethodCall(
   }
 
   if (method == "isFocused") {
-    result->Success(flutter::EncodableValue(::GetForegroundWindow() == hwnd_));
+    HWND fg = ::GetForegroundWindow();
+    bool focused = (fg == hwnd_);
+    if (!focused && fg != nullptr) {
+      DWORD fg_pid = 0;
+      ::GetWindowThreadProcessId(fg, &fg_pid);
+      focused = (fg_pid != 0 && fg_pid == ::GetCurrentProcessId());
+    }
+    result->Success(flutter::EncodableValue(focused));
     return;
   }
 
@@ -280,7 +328,7 @@ void FwShellBridge::HandleMethodCall(
   if (method == "destroyWindow") {
     RemoveTray();
     result->Success();
-    ::DestroyWindow(hwnd_);
+    ::PostMessageW(hwnd_, kDestroyWindowMessage, 0, 0);
     return;
   }
 
@@ -290,6 +338,7 @@ void FwShellBridge::HandleMethodCall(
 void FwShellBridge::InstallTray(const std::wstring& tooltip,
                                 const std::wstring& show_label,
                                 const std::wstring& quit_label) {
+  tooltip_ = tooltip;
   show_label_ = show_label;
   quit_label_ = quit_label;
 
@@ -325,6 +374,7 @@ void FwShellBridge::ShowTrayContextMenu() {
   ::AppendMenuW(menu, MF_STRING, kMenuIdShow, show_label_.c_str());
   ::AppendMenuW(menu, MF_STRING, kMenuIdQuit, quit_label_.c_str());
 
+  const auto alive = alive_;
   POINT pt = {};
   ::GetCursorPos(&pt);
   ::SetForegroundWindow(hwnd_);
@@ -334,6 +384,7 @@ void FwShellBridge::ShowTrayContextMenu() {
   ::PostMessageW(hwnd_, WM_NULL, 0, 0);
   ::DestroyMenu(menu);
 
+  if (!*alive) return;
   if (cmd == kMenuIdShow && channel_) {
     channel_->InvokeMethod("onTrayShow", nullptr);
   } else if (cmd == kMenuIdQuit && channel_) {
@@ -343,6 +394,17 @@ void FwShellBridge::ShowTrayContextMenu() {
 
 std::optional<LRESULT> FwShellBridge::HandleWindowMessage(
     HWND, UINT message, WPARAM, LPARAM lparam) {
+  if (message == kDestroyWindowMessage) {
+    ::DestroyWindow(hwnd_);
+    return 0;
+  }
+  if (taskbar_created_message_ != 0 && message == taskbar_created_message_) {
+    if (tray_installed_) {
+      tray_installed_ = false;
+      InstallTray(tooltip_, show_label_, quit_label_);
+    }
+    return 0;
+  }
   if (message != kTrayCallbackMessage) {
     return std::nullopt;
   }

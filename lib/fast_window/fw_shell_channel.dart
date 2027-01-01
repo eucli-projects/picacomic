@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/services.dart';
-import 'package:window_manager/window_manager.dart';
 
 import 'fw_runtime.dart';
 import 'window_bounds.dart';
@@ -99,12 +98,12 @@ class WindowsFwWindowDriver implements FwWindowDriver {
 
   @override
   Future<void> setAlwaysOnTop(bool value) async {
-    await windowManager.setAlwaysOnTop(value);
+    await _channel.invokeMethod<void>('setAlwaysOnTop', {'value': value});
   }
 
   @override
   Future<void> setSkipTaskbar(bool value) async {
-    await windowManager.setSkipTaskbar(value);
+    await _channel.invokeMethod<void>('setSkipTaskbar', {'value': value});
   }
 
   @override
@@ -131,10 +130,13 @@ class WindowsFwWindowDriver implements FwWindowDriver {
   }
 
   @override
-  void writeStdoutLine(String line) {
+  Future<void> writeStdoutLine(String line) async {
     // 同步经 Win32 STD_OUTPUT_HANDLE 管道直写，规避 GUI 子系统 CRT 缓冲吞输出。
-    unawaited(_channel.invokeMethod<void>('writeStdoutLine', {'line': line}).catchError((_) {
+    try {
+      await _channel.invokeMethod<void>('writeStdoutLine', {'line': line});
+    } catch (_) {
       stdout.writeln(line);
-    }));
+      await stdout.flush();
+    }
   }
 }

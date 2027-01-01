@@ -19,7 +19,7 @@ func TestSelfRepoPassesMetaAuditCleanly(t *testing.T) {
 	errBuf.Reset()
 	code := run([]string{"--root", "../../..", "--json"}, &out, &errBuf)
 	if code != 0 {
-		t.Fatalf("eucli-test-base itself MUST pass verify-test-system cleanly (code=%d):\n%s\n%s", code, out.String(), errBuf.String())
+		t.Fatalf("picacomic itself MUST pass verify-test-system cleanly (code=%d):\n%s\n%s", code, out.String(), errBuf.String())
 	}
 }
 
@@ -288,8 +288,29 @@ func TestAntiFalsePositiveRealWorldPatterns(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(root, "target", "release", "cache.db"), []byte("ignored-build-output"), 0o644)
 	// 5. Standard root CHANGELOG.md must NOT trigger DOC-02/DOC-03.
 	_ = os.WriteFile(filepath.Join(root, "CHANGELOG.md"), []byte("# Changelog\n"), 0o644)
+	// 6. Generated ios/Flutter/flutter_export_environment.sh and _test.dart sample paths must NOT trigger HARD-01.
+	writeMiniFile(t, root, "ios/Flutter/flutter_export_environment.sh", "export FLUTTER_ROOT=\"E:\\dev\\flutter\"\n")
+	writeMiniFile(t, root, "test/sample_test.dart", "const p = r'C:\\Users\\fake\\AppData';\n")
 
 	if findings := auditRepo(root); len(findings) > 0 {
 		t.Fatalf("expected 0 false positives on valid real-world patterns, got: %+v", findings)
 	}
+}
+
+func TestFlutterAndCppHygieneCoverage(t *testing.T) {
+	t.Run("dart production hardcoded path hits HARD-01", func(t *testing.T) {
+		root := seedValidMiniRepo(t)
+		writeMiniFile(t, root, "lib/bad.dart", "const p = r'E:\\dev\\secret';\n")
+		assertHitsRule(t, root, "HARD-01")
+	})
+	t.Run("cpp production hardcoded path hits HARD-01", func(t *testing.T) {
+		root := seedValidMiniRepo(t)
+		writeMiniFile(t, root, "windows/runner/bad.cpp", "const char* p = \"E:\\\\dev\\\\tool\";\n")
+		assertHitsRule(t, root, "HARD-01")
+	})
+	t.Run("flutter_export_environment.sh outside ios/Flutter still hits HARD-01", func(t *testing.T) {
+		root := seedValidMiniRepo(t)
+		writeMiniFile(t, root, "scripts/flutter_export_environment.sh", "export FLUTTER_ROOT=\"E:\\dev\\flutter\"\n")
+		assertHitsRule(t, root, "HARD-01")
+	})
 }

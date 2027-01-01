@@ -1,6 +1,15 @@
 import 'package:file_selector_platform_interface/file_selector_platform_interface.dart';
 
+import 'fw_runtime.dart';
+
 typedef NativeDialogRunner = Future<T> Function<T>(Future<T> Function() action);
+
+/// 在原生系统弹窗（如 Windows Hello 生物验证、文件选择器）期间抑制宿主失焦自动隐藏。
+Future<T> runWithFwNativeDialogGuard<T>(Future<T> Function() action) {
+  final coordinator = FwDesktopRuntime.current?.coordinator;
+  if (coordinator == null) return action();
+  return coordinator.runWithNativeDialogGuard(action);
+}
 
 /// 透明包装 `FileSelectorPlatform`，在原生文件/目录选择弹窗期间抑制宿主模式失焦自动隐藏。
 class GuardedFileSelectorPlatform extends FileSelectorPlatform {

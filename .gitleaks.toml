@@ -29,8 +29,13 @@ paths = [
 ]
 
 [[allowlists]]
-description = "上游公开漫画站客户端协议固定签名盐常量（非任何个人私密凭据）。"
+description = "上游公开漫画站客户端协议固定公开签名盐常量 185Hcomic3PAPP7R（仅限对应两处协议文件与该公开字面值）。"
+condition = "AND"
+paths = [
+  '''(?:^|[\\/])backend[\\/]lib[\\/]server\.dart$''',
+  '''(?:^|[\\/])lib[\\/]network[\\/]jm_network[\\/]jm_network\.dart$''',
+]
 regexTarget = "line"
 regexes = [
-  '''(?:static\s+)?const\s+(?:kJmSecret|jmSecret)\s*=\s*['"][^'"]+['"]''',
+  '''(?:static\s+)?const\s+(?:kJmSecret|jmSecret)\s*=\s*['"]185Hcomic3PAPP7R['"]''',
 ]

@@ -24,6 +24,8 @@ jobs:
   verify-and-package:
     name: Verify & Package (Windows)
     runs-on: windows-latest
+    env:
+      PUB_CACHE: ${{ runner.temp }}\pub-cache
 
     steps:
       - name: Checkout repository
@@ -34,9 +36,18 @@ jobs:
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
+          flutter-version: '3.47.6'
           channel: stable
           cache: true
           cache-key: flutter-:os:-:channel:-:version:-:arch:-:hash:
+
+      - name: Cache Pub dependencies
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.PUB_CACHE }}
+          key: ${{ runner.os }}-pub-${{ hashFiles('**/pubspec.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-pub-
 
       - name: Setup Node.js
         uses: actions/setup-node@v7
@@ -47,6 +58,7 @@ jobs:
         uses: actions/setup-go@v7
         with:
           go-version: '^1.24.0'
+          cache: false
 
       - name: Install golangci-lint
         uses: golangci/golangci-lint-action@v9
@@ -98,8 +110,8 @@ jobs:
           Add-Content -Path $env:GITHUB_PATH -Value $dest
           & $exe --version
 
-      - name: Fetch Flutter dependencies
-        run: flutter pub get
+      - name: Fetch locked Flutter dependencies
+        run: flutter pub get --enforce-lockfile
 
       - name: Static checks (verify-static)
         run: go -C .dev-tools run ./cmd/run-actions --root .. verify-static

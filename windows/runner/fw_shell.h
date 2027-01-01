@@ -37,7 +37,10 @@ class FwShellBridge {
 
   HWND hwnd_;
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> channel_;
+  std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
+  UINT taskbar_created_message_ = 0;
   bool tray_installed_ = false;
+  std::wstring tooltip_ = L"Pica Comic";
   std::wstring show_label_ = L"\x663E\x793A\x7A97\x53E3";
   std::wstring quit_label_ = L"\x9000\x51FA";
 };

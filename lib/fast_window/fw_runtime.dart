@@ -37,7 +37,7 @@ abstract class FwWindowDriver {
   });
   Future<void> removeTray();
   Future<void> destroyWindow();
-  void writeStdoutLine(String line);
+  Future<void> writeStdoutLine(String line);
 }
 
 /// FastWindow 桌面壳运行时总协调器。
@@ -91,6 +91,11 @@ class FwRuntimeCoordinator with WindowListener {
   }
 
   Future<void> initializeWindowAndServers() async {
+    if (args.action == 'close') {
+      await requestShutdown();
+      return;
+    }
+
     if (args.launched) {
       await driver.setSkipTaskbar(true);
       if (args.mode == 'default' || args.mode == 'top') {
@@ -115,22 +120,44 @@ class FwRuntimeCoordinator with WindowListener {
     if (plannedBounds != null) {
       await driver.setPhysicalBounds(plannedBounds);
       _rememberBounds(plannedBounds);
-    } else {
+    } else if (plan.hasPartialBounds) {
+      final current = await driver.getPhysicalBounds();
+      if (current != null) {
+        final merged = WindowBounds(
+          x: plan.x ?? current.x,
+          y: plan.y ?? current.y,
+          width: plan.width ?? current.width,
+          height: plan.height ?? current.height,
+        );
+        if (merged.isValid) {
+          await driver.setPhysicalBounds(merged);
+          _rememberBounds(merged);
+        }
+      }
+    }
+    if (_lastWindowBounds == null) {
+      // 在冷启动 hide 移出屏幕前，先在内存中记下初始屏内矩形（不落盘也不提前上报），
+      // 防止首次 show 时因无坐标可恢复而停留在 (-10000, -10000) 屏外。
       await _rememberBoundsFromWindow();
+      if (_lastWindowBounds == null && monitors.isNotEmpty) {
+        final primary = monitors.first;
+        final w = primary.width < 1280 ? primary.width : 1280;
+        final h = primary.height < 800 ? primary.height : 800;
+        final fallback = WindowBounds(
+          x: primary.x + (primary.width > w ? (primary.width - w) ~/ 2 : 0),
+          y: primary.y + (primary.height > h ? (primary.height - h) ~/ 2 : 0),
+          width: w,
+          height: h,
+        );
+        if (fallback.isValid) {
+          _rememberBounds(fallback);
+        }
+      }
     }
     _pendingRestoreMaximized = plan.maximize;
     _isMaximized = plan.maximize;
 
-    switch (args.action) {
-      case 'hide':
-        await _hideWithoutAnimation();
-      case 'close':
-        await requestShutdown();
-        return;
-      default:
-        await _showAndFocus();
-    }
-
+    // 先拉起控制服务与单实例服务并输出 fw-app-control-ready，再执行初始显隐，避免 bounds 抢跑在 ready 之前。
     _controlServer = await FwControlServer.start(
       appId: appId,
       serverId: 'fw-control',
@@ -148,10 +175,20 @@ class FwRuntimeCoordinator with WindowListener {
     );
     await _singleInstance!.startPrimary(onAction: applyControlAction);
 
-    driver.writeStdoutLine(jsonEncode({
+    await driver.writeStdoutLine(jsonEncode({
       'type': 'fw-app-commands',
       'commands': availableCommands.map((c) => c.toJson()).toList(),
     }));
+
+    switch (args.action) {
+      case 'hide':
+        await driver.hideOffscreenNoAnim();
+      default:
+        await _showAndFocus();
+        if (_lastWindowBounds == null) {
+          await _rememberBoundsFromWindow();
+        }
+    }
   }
 
   Future<void> applyControlAction(String action, String? command) async {
@@ -204,7 +241,7 @@ class FwRuntimeCoordinator with WindowListener {
     await _rememberBoundsFromWindow();
     _persistRememberedBounds();
     if (args.launched) {
-      _reportRememberedBounds();
+      await _reportRememberedBounds();
     }
   }
 
@@ -220,10 +257,12 @@ class FwRuntimeCoordinator with WindowListener {
   Future<void> requestShutdown() async {
     if (_shuttingDown) return;
     _shuttingDown = true;
-    await _rememberBoundsFromWindow();
+    if (await driver.isVisible()) {
+      await _rememberBoundsFromWindow();
+    }
     _persistRememberedBounds();
     if (args.launched) {
-      _reportRememberedBounds();
+      await _reportRememberedBounds();
     }
     await dispose();
     await driver.destroyWindow();
@@ -240,27 +279,36 @@ class FwRuntimeCoordinator with WindowListener {
   }
 
   Future<void> _hideToTray() async {
+    _blurHideTimer?.cancel();
     await _rememberBoundsFromWindow();
+    if (_isMaximized) {
+      _pendingRestoreMaximized = true;
+    }
     _persistRememberedBounds();
     await driver.hideOffscreenNoAnim();
   }
 
   Future<void> _hideWithoutAnimation() async {
+    _blurHideTimer?.cancel();
     await _rememberBoundsFromWindow();
+    if (_isMaximized) {
+      _pendingRestoreMaximized = true;
+    }
     _persistRememberedBounds();
     if (args.launched) {
-      _reportRememberedBounds();
+      await _reportRememberedBounds();
     }
     await driver.hideOffscreenNoAnim();
   }
 
   Future<void> _showAndFocus() async {
+    _blurHideTimer?.cancel();
     final bounds = _lastWindowBounds;
+    final shouldMaximize = _pendingRestoreMaximized;
+    _pendingRestoreMaximized = false;
     if (bounds != null) {
       await driver.setPhysicalBounds(bounds);
     }
-    final shouldMaximize = _pendingRestoreMaximized;
-    _pendingRestoreMaximized = false;
     await driver.showAndFocus(maximize: shouldMaximize);
   }
 
@@ -299,10 +347,10 @@ class FwRuntimeCoordinator with WindowListener {
     }
   }
 
-  void _reportRememberedBounds() {
+  Future<void> _reportRememberedBounds() async {
     final bounds = _lastWindowBounds;
     if (bounds == null || !bounds.isValid) return;
-    driver.writeStdoutLine(jsonEncode({
+    await driver.writeStdoutLine(jsonEncode({
       'type': 'fw-app-window-bounds',
       'windowBounds': bounds.toJson(),
     }));

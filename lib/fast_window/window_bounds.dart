@@ -140,6 +140,9 @@ class StartupBoundsPlan {
     }
     return null;
   }
+
+  bool get hasPartialBounds =>
+      (x != null && y != null) || (width != null && height != null);
 }
 
 StartupBoundsPlan resolveStartupBounds({
@@ -189,10 +192,13 @@ PersistedWindowBounds _sanitizeForMonitors(
   if (target != null) {
     width = math.min(width, math.max(target.width, kMinWindowWidth));
     height = math.min(height, math.max(target.height, kMinWindowHeight));
+    final minX = target.x + kMinVisibleOverlapWidth - width;
+    final maxX = target.x + target.width - kMinVisibleOverlapWidth;
+    final x = minX <= maxX ? bounds.x.clamp(minX, maxX) : target.x;
     final maxY = math.max(target.y, target.y + target.height - kMinVisibleOverlapHeight);
     final y = bounds.y.clamp(target.y, maxY);
     return PersistedWindowBounds(
-      x: bounds.x,
+      x: x,
       y: y,
       width: width,
       height: height,

@@ -6,6 +6,7 @@ import { rootDir, run } from './lib/v5-app-packaging.mjs'
 
 const BUILD_FLAG_BY_PROFILE = { release: '--release', dev: '--debug' }
 const OUTPUT_DIR_BY_PROFILE = { release: 'Release', dev: 'Debug' }
+const DEV_IGNORED_SYMBOL_EXTS = new Set(['.pdb', '.ilk', '.exp', '.lib'])
 
 function parseArgs(argv) {
   const out = { profile: 'release' }
@@ -42,7 +43,9 @@ export async function assertArtifactCovered(
   if (!profileConfig) throw new Error(`fw-app.build.json 缺少 profile: ${profile}`)
   const prefix = `${path.relative(baseDir, outDir).replaceAll('\\', '/')}/`
   const covered = collectCoveredEntryNames(profileConfig.files || [], prefix)
-  const actualEntries = (await fs.readdir(outDir, { withFileTypes: true })).map(entry => entry.name)
+  const actualEntries = (await fs.readdir(outDir, { withFileTypes: true }))
+    .map(entry => entry.name)
+    .filter(name => !(profile === 'dev' && DEV_IGNORED_SYMBOL_EXTS.has(path.extname(name).toLowerCase())))
 
   const missingInConfig = actualEntries.filter(name => !covered.has(name)).sort()
   if (missingInConfig.length > 0) {
@@ -62,7 +65,7 @@ export async function assertArtifactCovered(
 
 async function main() {
   const { profile } = parseArgs(process.argv.slice(2))
-  await run('flutter', ['pub', 'get'], rootDir)
+  await run('flutter', ['pub', 'get', '--enforce-lockfile'], rootDir)
   await run('flutter', ['build', 'windows', BUILD_FLAG_BY_PROFILE[profile]], rootDir)
 
   const outDir = path.join(rootDir, 'build', 'windows', 'x64', 'runner', OUTPUT_DIR_BY_PROFILE[profile])

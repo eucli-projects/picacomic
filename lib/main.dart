@@ -42,10 +42,21 @@ void main(List<String> args) {
         }
       } catch (error) {
         stderr.writeln('[picacomic] 启动配置非法，拒绝启动: $error');
+        await stderr.flush();
         exit(1);
       }
     }
     await init();
+    if (App.isWindows) {
+      final runtime = FwDesktopRuntime.current;
+      if (runtime != null && runtime.config.hasOverrides) {
+        final summary = runtime.config.activeOverrides
+            .map((e) => '${e.key}=${e.value} (${e.source.displayLabel})')
+            .join(', ');
+        LogManager.addLog(LogLevel.info, "FastWindow", "生效的非默认启动覆写: $summary");
+      }
+      await windowManager.ensureInitialized();
+    }
     FlutterError.onError = (details) {
       LogManager.addLog(LogLevel.error, "Unhandled Exception",
           "${details.exception}\n${details.stack}");

@@ -1,8 +1,24 @@
 import 'dart:convert';
+import 'dart:ffi' as ffi;
 import 'dart:io';
 
 import 'control_server.dart';
 import 'fw_args.dart';
+
+typedef _AllowSetForegroundWindowNative = ffi.Int32 Function(ffi.Uint32 dwProcessId);
+typedef _AllowSetForegroundWindowDart = int Function(int dwProcessId);
+
+void _allowWindowsForegroundActivation(int targetPid) {
+  if (!Platform.isWindows || targetPid <= 0) return;
+  try {
+    final user32 = ffi.DynamicLibrary.open('user32.dll');
+    final allowFn = user32.lookupFunction<_AllowSetForegroundWindowNative,
+        _AllowSetForegroundWindowDart>('AllowSetForegroundWindow');
+    allowFn(targetPid);
+  } catch (_) {
+    // Best-effort Windows foreground grant; forwarding continues regardless.
+  }
+}
 
 const String kSingleInstanceServerId = 'single-instance';
 const int kSingleInstanceMaxAgeMs = 12 * 60 * 60 * 1000;
@@ -87,15 +103,25 @@ class SingleInstanceManager {
   Future<bool> forwardToExisting(FwArgs args) async {
     final file = File(stateFilePath);
     if (!file.existsSync()) return false;
-    final state = _InstanceState.tryParse(file.readAsStringSync());
+    final String raw;
+    try {
+      raw = file.readAsStringSync();
+    } on FileSystemException {
+      return false;
+    }
+    final state = _InstanceState.tryParse(raw);
     if (state == null || !_isValidState(state)) {
       _removeStateFile();
       return false;
     }
+    final action = _forwardedAction(args);
+    if (action == 'show') {
+      _allowWindowsForegroundActivation(state.pidValue);
+    }
     final ok = await postControlRequest(
       addr: state.addr,
       token: state.token,
-      action: _forwardedAction(args),
+      action: action,
       command: args.command,
       expectedAppId: appId,
       expectedServerId: kSingleInstanceServerId,

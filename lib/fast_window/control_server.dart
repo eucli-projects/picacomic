@@ -33,7 +33,7 @@ class FwControlActionException implements Exception {
 }
 
 typedef FwControlActionHandler = Future<void> Function(String action, String? command);
-typedef StdoutLineWriter = void Function(String line);
+typedef StdoutLineWriter = FutureOr<void> Function(String line);
 
 String generateControlToken(String prefix) {
   final rng = Random.secure();
@@ -91,7 +91,7 @@ class FwControlServer {
     unawaited(instance._serveLoop());
 
     if (announceToStdout) {
-      stdoutWriter(jsonEncode({
+      await stdoutWriter(jsonEncode({
         'type': 'fw-app-control-ready',
         'control': {
           'mode': 'http',
@@ -165,6 +165,20 @@ class FwControlServer {
           'serverId': serverId,
           'protocolVersion': kControlProtocolVersion,
           'hostShortcuts': _availableCommands.map((c) => c.toJson()).toList(),
+        });
+        return;
+      }
+
+      if (action == 'close') {
+        // 先将 200 响应刷出并关闭连接，再异步触发关机，避免提前撕毁监听套接字造成调用方 ECONNRESET。
+        await _writeJson(req.response, HttpStatus.ok, {
+          'ok': true,
+          'appId': appId,
+          'serverId': serverId,
+          'protocolVersion': kControlProtocolVersion,
+        });
+        Timer.run(() {
+          unawaited(_onAction(action, command));
         });
         return;
       }

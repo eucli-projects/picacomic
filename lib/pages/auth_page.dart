@@ -1,4 +1,5 @@
 import 'package:flutter/scheduler.dart';
+import 'package:pica_comic/fast_window/native_dialog_guard.dart';
 import 'package:pica_comic/foundation/app.dart';
 import 'package:flutter/material.dart';
 import 'package:local_auth/local_auth.dart';
@@ -76,8 +77,9 @@ class _AuthPageState extends State<AuthPage> with WidgetsBindingObserver {
       return;
     }
     inProgress = true;
-    var res =
-        await LocalAuthentication().authenticate(localizedReason: "需要身份验证".tl);
+    var res = await runWithFwNativeDialogGuard(
+      () => LocalAuthentication().authenticate(localizedReason: "需要身份验证".tl),
+    );
     inProgress = false;
     if (res) {
       AuthPage.lock = false;
