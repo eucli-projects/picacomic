@@ -53,16 +53,14 @@ add_subdirectory(${FLUTTER_MANAGED_DIR})
 # Application build; see runner/CMakeLists.txt.
 add_subdirectory("runner")
 
+# Pinned Windows plugins (local_auth_windows, flutter_inappwebview_windows, etc.)
+# still include <experimental/coroutine>, which triggers MSVC 14.52+ (VS 2026 /
+# GitHub windows-latest) STL1011 unless silenced before plugin targets are added.
+add_compile_definitions(_SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS)
+
 # Generated plugin build rules, which manage building the plugins and adding
 # them to the application.
 include(flutter/generated_plugins.cmake)
-
-# Pinned local_auth_windows 1.0.11 still includes <experimental/coroutine>, which
-# triggers MSVC 14.52+ (VS 2026 / GitHub windows-latest) STL1011 unless silenced.
-if(TARGET local_auth_windows_plugin)
-  target_compile_definitions(local_auth_windows_plugin PRIVATE
-    _SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS)
-endif()
 
 
 # === Installation ===

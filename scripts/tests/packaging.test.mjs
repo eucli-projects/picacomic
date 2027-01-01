@@ -149,8 +149,10 @@ test('windows/CMakeLists.txt configures MSBuild MAX_PATH and MSVC 14.52 plugin g
   const cmake = await fs.readFile(path.join(rootDir, 'windows', 'CMakeLists.txt'), 'utf8')
   assert.match(cmake, /Directory\.Build\.targets/)
   assert.match(cmake, /TLogLocation/)
-  assert.match(cmake, /TARGET local_auth_windows_plugin/)
-  assert.match(cmake, /_SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS/)
+  assert.match(
+    cmake,
+    /add_compile_definitions\(_SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS\)[\s\S]*include\(flutter\/generated_plugins\.cmake\)/,
+  )
 })
 
 test('GitHub workflow files avoid unquoted trailing colons and job-level runner.temp expressions', async () => {
