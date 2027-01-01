@@ -25,8 +25,6 @@ jobs:
   build:
     name: Test, Build & Package Windows App
     runs-on: windows-latest
-    env:
-      PUB_CACHE: ${{ runner.temp }}\pub-cache
 
     steps:
       - name: Checkout repository
@@ -42,10 +40,17 @@ jobs:
           cache: true
           cache-key: flutter-:os:-:channel:-:version:-:arch:-:hash:
 
+      - name: Configure Pub cache path
+        shell: pwsh
+        run: |
+          $pubCache = Join-Path $env:RUNNER_TEMP "pub-cache"
+          New-Item -ItemType Directory -Force -Path $pubCache | Out-Null
+          Add-Content -Path $env:GITHUB_ENV -Value "PUB_CACHE=$pubCache"
+
       - name: Cache Pub dependencies
         uses: actions/cache@v4
         with:
-          path: ${{ env.PUB_CACHE }}
+          path: ${{ runner.temp }}\pub-cache
           key: ${{ runner.os }}-pub-${{ hashFiles('**/pubspec.lock') }}
           restore-keys: |
             ${{ runner.os }}-pub-
