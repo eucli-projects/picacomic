@@ -145,10 +145,31 @@ test('bumpSemver and writeAllVersions enforce 3-way version SSOT and reject mism
   }
 })
 
-test('windows/CMakeLists.txt configures short MSBuild tlog paths to guard against MAX_PATH (MSB3491)', async () => {
+test('windows/CMakeLists.txt configures MSBuild MAX_PATH and MSVC 14.52 plugin guards', async () => {
   const cmake = await fs.readFile(path.join(rootDir, 'windows', 'CMakeLists.txt'), 'utf8')
   assert.match(cmake, /Directory\.Build\.targets/)
   assert.match(cmake, /TLogLocation/)
+  assert.match(cmake, /TARGET local_auth_windows_plugin/)
+  assert.match(cmake, /_SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS/)
+})
+
+test('GitHub workflow files avoid unquoted trailing colons and job-level runner.temp expressions', async () => {
+  const wfDir = path.join(rootDir, '.github', 'workflows')
+  const entries = (await fs.readdir(wfDir)).filter(name => name.endsWith('.yml') || name.endsWith('.yaml'))
+  assert.ok(entries.length >= 3)
+  for (const name of entries) {
+    const content = await fs.readFile(path.join(wfDir, name), 'utf8')
+    assert.doesNotMatch(
+      content,
+      /^\s*cache-key:\s*[^'"\n]*:\s*$/m,
+      `${name} 中以冒号结尾的 cache-key 必须加引号，避免 YAML 解析失败`,
+    )
+    assert.doesNotMatch(
+      content,
+      /^ {4}env:\r?\n(?: {6}.*\r?\n)*? {6}[A-Z0-9_]+:\s*\$\{\{\s*runner\./m,
+      `${name} 的 job 级 env 不支持 runner.* 上下文，请改由步骤写入 GITHUB_ENV`,
+    )
+  }
 })
 
 test('flat portable upgrade preserves user-data/webview2/window-bounds, produces reproducible verified ZIP, and rolls back on collision', async () => {
