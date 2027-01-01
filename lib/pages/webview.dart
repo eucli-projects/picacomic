@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import 'package:pica_comic/components/components.dart';
+import 'package:pica_comic/fast_window/fw_runtime.dart';
 import 'package:pica_comic/foundation/app.dart';
 import 'package:pica_comic/foundation/ui_mode.dart';
 import 'package:pica_comic/network/http_client.dart';
@@ -62,11 +63,27 @@ class AppWebview extends StatefulWidget {
 }
 
 class _AppWebviewState extends State<AppWebview> {
+  static Future<WebViewEnvironment>? _windowsWebViewEnv;
+
   InAppWebViewController? controller;
 
   String title = "Webview";
 
   double _progress = 0;
+
+  Future<WebViewEnvironment?>? _envFuture;
+
+  @override
+  void initState() {
+    super.initState();
+    final userDataFolder = FwDesktopRuntime.current?.webviewDataDir;
+    if (App.isWindows && userDataFolder != null) {
+      _windowsWebViewEnv ??= WebViewEnvironment.create(
+        settings: WebViewEnvironmentSettings(userDataFolder: userDataFolder),
+      );
+      _envFuture = _windowsWebViewEnv;
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -102,7 +119,8 @@ class _AppWebviewState extends State<AppWebview> {
       )
     ];
 
-    Widget body = InAppWebView(
+    Widget buildInAppWebView(WebViewEnvironment? webViewEnvironment) => InAppWebView(
+      webViewEnvironment: webViewEnvironment,
       initialUrlRequest: URLRequest(url: WebUri(widget.initialUrl)),
       onTitleChanged: (c, t){
         if(mounted){
@@ -132,6 +150,18 @@ class _AppWebviewState extends State<AppWebview> {
         }
       },
     );
+
+    Widget body = _envFuture == null
+        ? buildInAppWebView(null)
+        : FutureBuilder<WebViewEnvironment?>(
+            future: _envFuture,
+            builder: (context, snapshot) {
+              if (snapshot.connectionState != ConnectionState.done) {
+                return const Center(child: CircularProgressIndicator());
+              }
+              return buildInAppWebView(snapshot.data);
+            },
+          );
 
     body = Stack(
       children: [
@@ -234,7 +264,7 @@ class DesktopWebview {
   void open() async {
     _webview = await WebviewWindow.create(configuration: CreateConfiguration(
       useWindowPositionAndSize: true,
-      userDataFolderWindows: "${App.dataPath}\\webview",
+      userDataFolderWindows: FwDesktopRuntime.current?.webviewDataDir ?? "${App.dataPath}\\webview",
       title: "webview",
       proxy: proxyHttpOverrides?.proxyStr,
     ));

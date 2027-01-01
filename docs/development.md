@@ -1,0 +1,36 @@
+> 归属：[仓库总入口](../README.md) · [文档总索引](README.md)
+
+# 开发、构建、验证与发布
+
+本仓库基于 Flutter 桌面端（Windows）与自托管 Dart 服务端（`backend/`），开发治理底座对齐 `eucli-repo-base@0.1.0` 与 `eucli-test-base@0.10.1`。
+
+## 扁平便携布局与 `user-data/` 隔离
+
+Windows 打包产物采用 FastWindow 扁平自包含便携包布局，应用本体与运行数据同层共存：
+
+- `data/`：Flutter Windows 引擎硬编码只读运行资产目录（`icudtl.dat`、`flutter_assets` 等），已在 `fw-app.json` 中经 `reservedNameExemptions` 显式声明豁免。
+- `user-data/`：应用全部便携用户数据目录（设置、数据库、收藏、下载、缓存与 `shared_preferences.json` 全部通过平台存储层统一收口于此，绝不写系统盘用户目录）。
+- `webview2/`：内嵌 WebView2 独立运行目录。
+- `window-bounds.json`：实例级窗口位置与尺寸记忆。
+
+多实例参数化隔离与非默认覆写可见性见 [启动配置](../launch/README.md)。
+
+## 常用动作（`eucli-run.json`）
+
+统一经纯标准库 Go 动作执行器 `go -C .dev-tools run ./cmd/run-actions --root .. <动作名>`（或 `eucli-run`）驱动：
+
+| 动作 | 用途 |
+| --- | --- |
+| `verify-static` | Go 静态门禁 + Dart 分析（`lib/fast_window`/`test/fast_window` 严检及集成入口文件）+ 密钥三态扫描 + `edm` 文档门禁 + 通用基线原子 + 测试体系元自检 + 三处版本一致性检查 |
+| `verify-unit` | 全量 Flutter/Dart 单测 + 打包脚本单测 + 实机隔离工具单测 + `.dev-tools` Go 底座单测 |
+| `verify-fast` | 本机快速闭环（`verify-static` → `verify-unit`） |
+| `package` | 编译 Windows Release、校验构建产物覆盖、装配扁平便携目录并生成商店基础包 ZIP |
+| `verify-instances-local` | 本机实机验收：底座隔离/造数/可复现/基准 + 真实 `pica_comic.exe` 沙箱隔离与控制协议自检 + 定制占位提示 |
+| `verify-all` | 默认经 `ci-route` 路由至云端 CI 执行全量验收（`verify-all-local` 为本机兜底） |
+| `version-check` | 校验 `release.json`、`pubspec.yaml`、`lib/foundation/def.dart` 三处版本号一致 |
+
+## 云端 CI 与三层自包含发布
+
+- **文档门禁（`.github/workflows/doc-check.yml`）**：秒级复用 `reusable-doc-check.yml`。
+- **Windows CI（`.github/workflows/ci.yml`）**：在 `windows-latest` 执行 `verify-static` → `verify-unit` → `package` → `verify-instances-local`（纯 `**/*.md` 改动自动跳过）。
+- **三层云端发布（`.github/workflows/release.yml`）**：仅手动触发 `workflow_dispatch`（默认 `dry_run: true`），构建 `fw-app-raw` 原始包后经 `workflow_call` 交由 `eucli-projects/fast-window-release-workflows/.github/workflows/release-fw-app.yml@main` 完成商店包封装、离线验收、GitHub Release 上传与 `catalog.json` 原子更新。

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:desktop_webview_window/desktop_webview_window.dart';
 import 'package:dynamic_color/dynamic_color.dart';
@@ -8,6 +9,7 @@ import 'package:flutter_displaymode/flutter_displaymode.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:pica_comic/base.dart';
 import 'package:pica_comic/components/window_frame.dart';
+import 'package:pica_comic/fast_window/fw_runtime.dart';
 import 'package:pica_comic/foundation/app.dart';
 import 'package:pica_comic/foundation/app_page_route.dart';
 import 'package:pica_comic/foundation/log.dart';
@@ -32,7 +34,29 @@ void main(List<String> args) {
   }
   runZonedGuarded(() async {
     WidgetsFlutterBinding.ensureInitialized();
+    if (App.isWindows) {
+      try {
+        final shouldContinue = await FwDesktopRuntime.bootstrapDesktop(args);
+        if (!shouldContinue) {
+          exit(0);
+        }
+      } catch (error) {
+        stderr.writeln('[picacomic] 启动配置非法，拒绝启动: $error');
+        await stderr.flush();
+        exit(1);
+      }
+    }
     await init();
+    if (App.isWindows) {
+      final runtime = FwDesktopRuntime.current;
+      if (runtime != null && runtime.config.hasOverrides) {
+        final summary = runtime.config.activeOverrides
+            .map((e) => '${e.key}=${e.value} (${e.source.displayLabel})')
+            .join(', ');
+        LogManager.addLog(LogLevel.info, "FastWindow", "生效的非默认启动覆写: $summary");
+      }
+      await windowManager.ensureInitialized();
+    }
     FlutterError.onError = (details) {
       LogManager.addLog(LogLevel.error, "Unhandled Exception",
           "${details.exception}\n${details.stack}");
@@ -40,7 +64,9 @@ void main(List<String> args) {
     notFirstUse = appdata.firstUse[3] == "1";
     setNetworkProxy();
     runApp(const MyApp());
-    if (App.isDesktop) {
+    if (App.isWindows) {
+      await FwDesktopRuntime.current!.attachWindow();
+    } else if (App.isDesktop) {
       await windowManager.ensureInitialized();
       windowManager.waitUntilReadyToShow().then((_) async {
         await windowManager.setTitleBarStyle(

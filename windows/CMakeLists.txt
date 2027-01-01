@@ -53,6 +53,11 @@ add_subdirectory(${FLUTTER_MANAGED_DIR})
 # Application build; see runner/CMakeLists.txt.
 add_subdirectory("runner")
 
+# Pinned Windows plugins (local_auth_windows, flutter_inappwebview_windows, etc.)
+# still include <experimental/coroutine>, which triggers MSVC 14.52+ (VS 2026 /
+# GitHub windows-latest) STL1011 unless silenced before plugin targets are added.
+add_compile_definitions(_SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS)
+
 # Generated plugin build rules, which manage building the plugins and adding
 # them to the application.
 include(flutter/generated_plugins.cmake)
@@ -100,3 +105,15 @@ install(DIRECTORY "${PROJECT_BUILD_DIR}/${FLUTTER_ASSET_DIR_NAME}"
 install(FILES "${AOT_LIBRARY}" DESTINATION "${INSTALL_BUNDLE_DATA_DIR}"
   CONFIGURATIONS Profile;Release
   COMPONENT Runtime)
+
+# Shorten Visual Studio MSBuild tlog/state paths under build/windows/x64/ to prevent
+# Windows 260-char MAX_PATH failures (MSB3491) in nested multi-branch worktrees.
+file(WRITE "${CMAKE_BINARY_DIR}/Directory.Build.targets" [=[
+<Project>
+  <PropertyGroup>
+    <TLogLocation>$(IntDir)t\</TLogLocation>
+    <LastBuildState>$(TLogLocation)s.lbs</LastBuildState>
+    <LastBuildUnsuccessful>$(TLogLocation)u.lbu</LastBuildUnsuccessful>
+  </PropertyGroup>
+</Project>
+]=])

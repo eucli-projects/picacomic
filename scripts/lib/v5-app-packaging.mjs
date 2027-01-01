@@ -6,11 +6,14 @@ import process from 'node:process'
 import { spawn } from 'node:child_process'
 import {
   DEFAULT_V5_APP_PROFILE,
+  V5_APP_MANIFEST_FILE,
   isReservedNameExempted,
-  isV5AppProfile,
+  isReservedPackageEntryName,
   isSafeId,
+  isV5AppProfile,
   loadAppConfig,
   normalizeRel,
+  parseReservedNameExemptions,
   parseSemverStrict,
   readJson,
   rootDir,
@@ -19,22 +22,12 @@ import { packZipDirectory } from './v5-app-zip.mjs'
 
 export { DEFAULT_V5_APP_PROFILE, isSafeId, loadAppConfig, normalizeRel, parseSemverStrict, readJson, rootDir }
 
-export const DEFAULT_V5_APP_OUT_DIR = path.join(rootDir, '.tmp', 'dist-v5-apps')
-const V5_APP_PACKAGE_DIR_NAME = 'package'
-const V5_APP_DATA_DIR_NAME = 'data'
+const DEV_LOCAL_CONFIG_PATH = path.join(rootDir, 'dev', 'dev.local.json')
+const DEFAULT_OUT_DIR = path.join(rootDir, '.tmp', 'dist-v5-apps')
 const V5_APP_ICON_MIME_BY_EXT = new Map([
   ['.png', 'image/png'],
-  ['.jpg', 'image/jpeg'],
-  ['.jpeg', 'image/jpeg'],
-  ['.webp', 'image/webp'],
-  ['.gif', 'image/gif'],
-  ['.ico', 'image/x-icon'],
   ['.svg', 'image/svg+xml'],
 ])
-
-export function v5AppStagePackageDir(stageDir) {
-  return path.join(stageDir, V5_APP_PACKAGE_DIR_NAME)
-}
 
 export async function exists(filePath) {
   try {
@@ -43,6 +36,10 @@ export async function exists(filePath) {
   } catch {
     return false
   }
+}
+
+function uniqueTempSuffix() {
+  return `${Date.now()}-${crypto.randomBytes(4).toString('hex')}`
 }
 
 function cmdQuote(value) {
@@ -54,8 +51,6 @@ function cmdQuote(value) {
 
 function resolveSpawnSpec(command, args) {
   if (process.platform === 'win32') {
-    // Windows 下统一交给命令解释器：flutter 等入口是 .bat，直接 spawn 不可靠。
-    // cmd /c 引号规则：命令全文以引号开头时才需要外层再包一层，交给 /s 剥离。
     const line = [command, ...args].map(cmdQuote).join(' ')
     const commandLine = line.startsWith('"') ? `"${line}"` : line
     return { command: process.env.ComSpec || 'cmd.exe', args: ['/d', '/s', '/c', commandLine] }
@@ -63,7 +58,7 @@ function resolveSpawnSpec(command, args) {
   return { command, args }
 }
 
-// 构建子进程的 stdout 汇入父进程 stderr：命令行工具自身的 stdout 只留给协议回执解析的 JSON。
+// 构建子进程的 stdout 汇入父进程 stderr：命令行工具自身的 stdout 只留给回执 JSON。
 export function run(command, args, cwd, opts = {}) {
   return new Promise((resolve, reject) => {
     const spec = resolveSpawnSpec(command, args)
@@ -91,111 +86,31 @@ export async function sha256FileHex(filePath) {
   })
 }
 
-async function copyEntry(src, dst) {
-  const st = await fs.stat(src).catch(error => {
-    throw new Error(`缺少打包输入: ${src} (${error.message})`)
-  })
-  if (st.isDirectory()) {
-    await fs.rm(dst, { recursive: true, force: true })
-    await fs.mkdir(path.dirname(dst), { recursive: true })
-    await fs.cp(src, dst, { recursive: true })
-    return
-  }
-  if (!st.isFile()) throw new Error(`打包输入不是文件或目录: ${src}`)
-  await fs.mkdir(path.dirname(dst), { recursive: true })
-  await fs.copyFile(src, dst)
-}
-
-async function replaceDirAtomic(srcDir, dstDir) {
-  const parent = path.dirname(dstDir)
-  const base = path.basename(dstDir)
-  const stamp = Date.now()
-  const backupDir = path.join(parent, `.tmp-backup-${base}-${stamp}`)
-  await fs.rm(backupDir, { recursive: true, force: true })
-
-  let backedUp = false
-  if (await exists(dstDir)) {
-    try {
-      await fs.rename(dstDir, backupDir)
-      backedUp = true
-    } catch (error) {
-      throw new Error(`无法替换 v5 app staging 目录，可能应用仍在运行: ${dstDir} (${error.message})`)
-    }
-  }
-
+function readDevOverrides() {
+  if (!fssync.existsSync(DEV_LOCAL_CONFIG_PATH)) return {}
   try {
-    await fs.rename(srcDir, dstDir)
+    const parsed = JSON.parse(fssync.readFileSync(DEV_LOCAL_CONFIG_PATH, 'utf8'))
+    return parsed && typeof parsed === 'object' ? parsed : {}
   } catch (error) {
-    let restoreError = null
-    if (backedUp) {
-      try {
-        await fs.rename(backupDir, dstDir)
-      } catch (e) {
-        restoreError = e
-      }
-    }
-    const restoreMessage = restoreError ? `；恢复旧目录失败: ${restoreError.message}` : ''
-    throw new Error(`写入 v5 app staging 目录失败: ${dstDir} (${error.message})${restoreMessage}`)
-  }
-
-  if (backedUp) await fs.rm(backupDir, { recursive: true, force: true })
-}
-
-function isInternalStageTempEntry(name) {
-  return name.startsWith('.tmp-stage-package-') || name.startsWith('.tmp-backup-package-')
-}
-
-async function prepareStageContainer(stageDir) {
-  if (!(await exists(stageDir))) {
-    await fs.mkdir(stageDir, { recursive: true })
-    return
-  }
-
-  const stat = await fs.stat(stageDir)
-  if (!stat.isDirectory()) throw new Error(`v5 app staging 路径已存在但不是目录: ${stageDir}`)
-
-  const entries = await fs.readdir(stageDir, { withFileTypes: true })
-  const hasLegacyManifest = entries.some(entry => entry.isFile() && entry.name === 'fw-app.json')
-  if (hasLegacyManifest) {
-    for (const entry of entries) {
-      if (entry.name === V5_APP_DATA_DIR_NAME) continue
-      await fs.rm(path.join(stageDir, entry.name), { recursive: true, force: true })
-    }
-    return
-  }
-
-  for (const entry of entries) {
-    if (entry.name === V5_APP_PACKAGE_DIR_NAME || entry.name === V5_APP_DATA_DIR_NAME) continue
-    if (isInternalStageTempEntry(entry.name)) {
-      await fs.rm(path.join(stageDir, entry.name), { recursive: true, force: true })
-      continue
-    }
-    throw new Error(`v5 app staging 容器存在未知顶层条目，拒绝覆盖: ${path.join(stageDir, entry.name)}`)
+    throw new Error(`解析 dev/dev.local.json 失败: ${error.message}`)
   }
 }
 
-async function assertNoReservedPackageDataDir(packageRoot, exemptions) {
-  if (await exists(path.join(packageRoot, V5_APP_DATA_DIR_NAME)) && !isReservedNameExempted(exemptions, V5_APP_DATA_DIR_NAME)) {
-    throw new Error(`程序包根目录不允许包含保留数据目录: ${V5_APP_DATA_DIR_NAME}`)
+export function resolvePackageOutDir(appDir = rootDir) {
+  const overrides = readDevOverrides()
+  if (typeof overrides.packageOutDir === 'string' && overrides.packageOutDir.trim()) {
+    return path.resolve(appDir, overrides.packageOutDir.trim())
   }
+  return path.join(appDir, '.tmp', 'dist-v5-apps')
 }
 
-function getV5AppIconMime(iconRel) {
-  return V5_APP_ICON_MIME_BY_EXT.get(path.extname(String(iconRel || '')).toLowerCase()) || ''
-}
-
-async function zipDirContents(sourceDir, zipPath) {
-  await fs.rm(zipPath, { force: true })
-  await fs.mkdir(path.dirname(zipPath), { recursive: true })
-  packZipDirectory(sourceDir, zipPath)
-}
-
-export async function loadV5AppVersion(config) {
-  const source = normalizeRel(config.versionSource, 'versionSource')
-  const data = await readJson(path.join(config.appDir, source))
-  const version = parseSemverStrict(data.version)
-  if (!version) throw new Error(`${source}.version 必须是 x.y.z 格式`)
-  return version
+export function defaultV5AppStageDir(config, profile = DEFAULT_V5_APP_PROFILE) {
+  const id = normalizeV5AppProfile(profile)
+  const overrides = readDevOverrides()
+  if (id === DEFAULT_V5_APP_PROFILE && typeof overrides.packageStageDir === 'string' && overrides.packageStageDir.trim()) {
+    return path.resolve(config.appDir, overrides.packageStageDir.trim())
+  }
+  return path.join(config.appDir, getV5AppProfile(config, id).stageDir)
 }
 
 export function normalizeV5AppProfile(profile = DEFAULT_V5_APP_PROFILE) {
@@ -211,25 +126,19 @@ export function getV5AppProfile(config, profile = DEFAULT_V5_APP_PROFILE) {
   return { id, ...profileConfig }
 }
 
-export function defaultV5AppStageDir(config, profile = DEFAULT_V5_APP_PROFILE) {
-  return path.join(config.appDir, getV5AppProfile(config, profile).stageDir)
+export async function loadV5AppVersion(config) {
+  const source = normalizeRel(config.versionSource, 'versionSource')
+  const data = await readJson(path.join(config.appDir, source))
+  const version = parseSemverStrict(data.version)
+  if (!version) throw new Error(`${source}.version 必须是 x.y.z 格式`)
+  return version
 }
 
-function validateCommands(commands) {
-  if (!Array.isArray(commands)) throw new Error('commands 必须是数组')
-  const seen = new Set()
-  return commands.map(command => {
-    const id = String(command?.id || '').trim()
-    const title = String(command?.title || '').trim()
-    if (!isSafeId(id)) throw new Error(`command id 不合法: ${id}`)
-    if (!title || title.length > 80) throw new Error(`command title 不合法: ${id}`)
-    if (seen.has(id)) throw new Error(`command id 重复: ${id}`)
-    seen.add(id)
-    return { id, title }
-  })
-}
-
-function buildRuntimeManifest(config, version) {
+export function buildRuntimeManifest(config, version) {
+  const reservedNameExemptions = parseReservedNameExemptions(
+    config.reservedNameExemptions,
+    'reservedNameExemptions',
+  )
   return {
     type: config.type,
     id: config.id,
@@ -240,101 +149,243 @@ function buildRuntimeManifest(config, version) {
       windowsExecutable: normalizeRel(config.executable, 'executable'),
       icon: normalizeRel(config.icon, 'icon'),
     },
-    commands: validateCommands(config.commands || []),
+    commands: config.commands || [],
+    ...(reservedNameExemptions.length > 0 ? { reservedNameExemptions } : {}),
   }
 }
 
-async function validateStagedV5App(packageRoot, manifest, exemptions = []) {
-  if (manifest.type !== 'desktop-app') throw new Error(`fw-app.type 必须为 desktop-app: ${manifest.type}`)
-  const executable = normalizeRel(manifest.package.windowsExecutable, 'fw-app.package.windowsExecutable')
-  const icon = normalizeRel(manifest.package.icon, 'fw-app.package.icon')
+async function copyEntry(src, dst) {
+  const st = await fs.stat(src).catch(error => {
+    throw new Error(`缺少打包输入: ${src} (${error.message})`)
+  })
+  if (st.isDirectory()) {
+    await fs.rm(dst, { recursive: true, force: true })
+    await fs.mkdir(path.dirname(dst), { recursive: true })
+    await fs.cp(src, dst, { recursive: true })
+    return
+  }
+  if (!st.isFile()) throw new Error(`打包输入不是文件或目录: ${src}`)
+  await fs.mkdir(path.dirname(dst), { recursive: true })
+  await fs.copyFile(src, dst)
+}
+
+async function statOrNull(filePath) {
+  try {
+    return await fs.lstat(filePath)
+  } catch (error) {
+    if (error?.code === 'ENOENT') return null
+    throw error
+  }
+}
+
+async function rollbackOverlay(dstDir, backupDir, steps, createdDst) {
+  const failures = []
+  for (let index = steps.length - 1; index >= 0; index -= 1) {
+    const step = steps[index]
+    if (step.kind === 'placed') {
+      await fs.rm(path.join(dstDir, step.rel), { force: true }).catch(err => {
+        failures.push(`移除新文件失败 ${step.rel}: ${err.message}`)
+      })
+    } else if (step.kind === 'backedUp') {
+      const backupPath = path.join(backupDir, step.rel)
+      const targetPath = path.join(dstDir, step.rel)
+      if (await exists(backupPath)) {
+        await fs.rename(backupPath, targetPath).catch(err => {
+          failures.push(`恢复旧文件失败 ${step.rel}: ${err.message}`)
+        })
+      }
+    } else if (step.kind === 'createdDir') {
+      await fs.rmdir(path.join(dstDir, step.rel)).catch(() => {})
+    }
+  }
+  if (createdDst) {
+    await fs.rmdir(dstDir).catch(() => {})
+  }
+  return failures
+}
+
+// 事务性逐文件覆盖合并：仅覆盖本次包内文件，保留已有 user-data/、webview2/ 与 window-bounds.json。
+async function overlayDirFromTmp(srcDir, dstDir) {
+  const parent = path.dirname(dstDir)
+  const base = path.basename(dstDir)
+  const backupDir = path.join(parent, `.tmp-backup-${base}-${uniqueTempSuffix()}`)
+  const steps = []
+  let createdDst = false
+
+  const existingDst = await statOrNull(dstDir)
+  if (existingDst && !existingDst.isDirectory()) {
+    throw new Error(`staging 路径已存在但不是目录: ${dstDir}`)
+  }
+  if (!existingDst) {
+    await fs.mkdir(dstDir, { recursive: true })
+    createdDst = true
+  }
+
+  const mergeDir = async (currentSrc, relPrefix) => {
+    const entries = await fs.readdir(currentSrc, { withFileTypes: true })
+    for (const entry of entries) {
+      const rel = relPrefix ? path.join(relPrefix, entry.name) : entry.name
+      const srcPath = path.join(currentSrc, entry.name)
+      const dstPath = path.join(dstDir, rel)
+
+      if (entry.isDirectory()) {
+        const targetStat = await statOrNull(dstPath)
+        if (targetStat && !targetStat.isDirectory()) {
+          throw new Error(`目标路径已存在同名文件，拒绝覆盖目录: ${dstPath}`)
+        }
+        if (!targetStat) {
+          await fs.mkdir(dstPath)
+          steps.push({ kind: 'createdDir', rel })
+        }
+        await mergeDir(srcPath, rel)
+        continue
+      }
+
+      if (!entry.isFile()) {
+        throw new Error(`不支持的打包条目类型: ${srcPath}`)
+      }
+      const targetStat = await statOrNull(dstPath)
+      if (targetStat?.isDirectory()) {
+        throw new Error(`目标路径已存在同名目录，拒绝覆盖文件: ${dstPath}`)
+      }
+      if (targetStat) {
+        const backupPath = path.join(backupDir, rel)
+        await fs.mkdir(path.dirname(backupPath), { recursive: true })
+        await fs.rename(dstPath, backupPath)
+        steps.push({ kind: 'backedUp', rel })
+      }
+      await fs.rename(srcPath, dstPath)
+      steps.push({ kind: 'placed', rel })
+    }
+  }
+
+  try {
+    await mergeDir(srcDir, '')
+  } catch (error) {
+    const rollbackErrors = await rollbackOverlay(dstDir, backupDir, steps, createdDst)
+    await fs.rm(backupDir, { recursive: true, force: true }).catch(() => {})
+    const suffix = rollbackErrors.length ? `；回滚异常: ${rollbackErrors.join('; ')}` : ''
+    throw new Error(`${error.message}${suffix}`)
+  }
+
+  await fs.rm(backupDir, { recursive: true, force: true })
+}
+
+async function assertNoUnexemptedReservedEntries(packageRoot, reservedNameExemptions) {
+  const exemptions = parseReservedNameExemptions(reservedNameExemptions, 'reservedNameExemptions')
+  const entries = await fs.readdir(packageRoot, { withFileTypes: true })
+  for (const entry of entries) {
+    if (isReservedPackageEntryName(entry.name) && !isReservedNameExempted(exemptions, entry.name)) {
+      throw new Error(
+        `程序包根目录不允许包含未豁免的保留目录/条目: ${entry.name}（若确需打包请在 fw-app.json 的 reservedNameExemptions 中声明）`,
+      )
+    }
+  }
+}
+
+async function validatePackagedContents(packageRoot, manifest, reservedNameExemptions) {
+  const executable = normalizeRel(manifest.package.windowsExecutable, 'windowsExecutable')
+  const icon = normalizeRel(manifest.package.icon, 'icon')
   if (!(await exists(path.join(packageRoot, executable)))) throw new Error(`windowsExecutable 不存在: ${executable}`)
   if (!(await exists(path.join(packageRoot, icon)))) throw new Error(`icon 不存在: ${icon}`)
-  if (!getV5AppIconMime(icon)) throw new Error(`fw-app.package.icon 必须是受支持的图片格式: ${icon}`)
-  if (!(await exists(path.join(packageRoot, 'fw-app.json')))) throw new Error('staging 目录缺少 fw-app.json')
-  await assertNoReservedPackageDataDir(packageRoot, exemptions)
+  if (!V5_APP_ICON_MIME_BY_EXT.has(path.extname(icon).toLowerCase())) {
+    throw new Error(`fw-app.package.icon 只支持 .png 或 .svg: ${icon}`)
+  }
+  await assertNoUnexemptedReservedEntries(packageRoot, reservedNameExemptions)
 }
 
-async function writeRuntimeManifest(packageRoot, manifest) {
-  await fs.writeFile(path.join(packageRoot, 'fw-app.json'), JSON.stringify(manifest, null, 2) + '\n', 'utf8')
-}
-
-async function populateV5AppStageDir(config, profileConfig, packageRoot, version) {
+async function populateCleanPackageDir(config, profile, packageRoot, version) {
   await fs.mkdir(packageRoot, { recursive: true })
-
-  for (const file of profileConfig.files) {
+  for (const file of profile.files) {
     const fromRel = normalizeRel(file.from, 'files.from')
     const toRel = normalizeRel(file.to, 'files.to')
     await copyEntry(path.join(config.appDir, fromRel), path.join(packageRoot, toRel))
   }
-
   const manifest = buildRuntimeManifest(config, version)
-  await writeRuntimeManifest(packageRoot, manifest)
-  await validateStagedV5App(packageRoot, manifest, config.reservedNameExemptions)
+  await fs.writeFile(
+    path.join(packageRoot, V5_APP_MANIFEST_FILE),
+    `${JSON.stringify(manifest, null, 2)}\n`,
+    'utf8',
+  )
+  await validatePackagedContents(packageRoot, manifest, config.reservedNameExemptions)
   return manifest
 }
 
-export async function stageV5AppPackage(config, opts = {}) {
+async function assembleFlatStage(config, opts = {}) {
   const profile = getV5AppProfile(config, opts.profile)
   if (!opts.noBuild) {
-    const runOpts = opts.env ? { env: opts.env } : {}
-    await run(profile.buildCommand.command, profile.buildCommand.args, config.appDir, runOpts)
+    await run(profile.buildCommand.command, profile.buildCommand.args, config.appDir, opts)
   }
 
   const version = await loadV5AppVersion(config)
   const stageDir = path.resolve(config.appDir, String(opts.stageDir || defaultV5AppStageDir(config, profile.id)))
   const parent = path.dirname(stageDir)
   const base = path.basename(stageDir)
-  const packageDir = v5AppStagePackageDir(stageDir)
-  const tmpDir = path.join(stageDir, `.tmp-stage-package-${base}-${Date.now()}`)
+  const tmpDir = path.join(parent, `.tmp-stage-${base}-${uniqueTempSuffix()}`)
+  const targetZipPath = opts.zipPath ? path.resolve(opts.zipPath) : ''
+  const tmpZipPath = targetZipPath
+    ? path.join(path.dirname(targetZipPath), `.tmp-${path.basename(targetZipPath)}-${uniqueTempSuffix()}`)
+    : ''
+
   await fs.mkdir(parent, { recursive: true })
-  await prepareStageContainer(stageDir)
   await fs.rm(tmpDir, { recursive: true, force: true })
   await fs.mkdir(tmpDir, { recursive: true })
 
   try {
-    const manifest = await populateV5AppStageDir(config, profile, tmpDir, version)
-    await replaceDirAtomic(tmpDir, packageDir)
+    const manifest = await populateCleanPackageDir(config, profile, tmpDir, version)
+    if (tmpZipPath) {
+      await fs.rm(tmpZipPath, { force: true })
+      await fs.mkdir(path.dirname(tmpZipPath), { recursive: true })
+      packZipDirectory(tmpDir, tmpZipPath)
+    }
+    await overlayDirFromTmp(tmpDir, stageDir)
+    if (tmpZipPath) {
+      await fs.rm(targetZipPath, { force: true })
+      await fs.rename(tmpZipPath, targetZipPath)
+    }
     return {
       appId: config.id,
       profile: profile.id,
       version,
       stageDir,
-      packageDir,
-      executablePath: path.join(packageDir, manifest.package.windowsExecutable),
-      manifestPath: path.join(packageDir, 'fw-app.json'),
+      executablePath: path.join(stageDir, manifest.package.windowsExecutable),
+      manifestPath: path.join(stageDir, V5_APP_MANIFEST_FILE),
       manifest,
     }
-  } catch (error) {
+  } finally {
     await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {})
-    throw error
+    if (tmpZipPath) {
+      await fs.rm(tmpZipPath, { force: true }).catch(() => {})
+    }
   }
 }
 
-// 成品产出边界：装配 release 包并输出扁平商店基础包，发布由上层的中央工具负责。
-export async function buildV5AppPackage(config, opts) {
-  const profile = normalizeV5AppProfile(opts?.profile)
-  if (profile !== DEFAULT_V5_APP_PROFILE) throw new Error('v5 app 正式打包只允许 release profile')
+export async function stageV5AppPackage(config, opts = {}) {
+  return await assembleFlatStage(config, opts)
+}
 
-  const staged = await stageV5AppPackage(config, {
-    noBuild: opts?.noBuild,
-    profile,
-    stageDir: opts?.stageDir,
-    env: opts?.env,
-  })
-  const { version } = staged
-  const outDir = String(opts?.outDir || DEFAULT_V5_APP_OUT_DIR)
-
+export async function buildV5AppPackage(config, opts = {}) {
+  const profile = normalizeV5AppProfile(opts.profile)
+  if (profile !== DEFAULT_V5_APP_PROFILE) {
+    throw new Error('v5 app 正式打包只允许 release profile')
+  }
+  const version = await loadV5AppVersion(config)
+  const outDir = String(opts.outDir || resolvePackageOutDir(config.appDir) || DEFAULT_OUT_DIR)
   const zipName = `${config.id}-${version}-windows.zip`
   const zipPath = path.join(outDir, zipName)
-  await zipDirContents(staged.packageDir, zipPath)
 
+  const staged = await assembleFlatStage(config, {
+    noBuild: opts.noBuild,
+    profile,
+    stageDir: opts.stageDir,
+    zipPath,
+  })
   const sha256 = await sha256FileHex(zipPath)
   const sizeBytes = (await fs.stat(zipPath)).size
 
   return {
     appId: config.id,
-    version,
+    version: staged.version,
     zipName,
     zipPath,
     sha256,

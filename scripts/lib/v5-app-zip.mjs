@@ -1,13 +1,15 @@
-import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { deflateRawSync } from 'node:zlib'
 
-// 确定性 ZIP 打包（零外部依赖，只支持普通 ZIP：不处理分卷与 Zip64）。
 const zipEndOfCentralDirectorySignature = 0x06054b50
 const zipCentralDirectorySignature = 0x02014b50
 const zipLocalHeaderSignature = 0x04034b50
 const zipUTF8Flag = 0x0800
 const zipMethodDeflate = 8
+// 固定 DOS 时间戳（1980-01-01 00:00:00），确保相同内容逐字节可复现。
+const zipFixedDosTime = 0x0000
+const zipFixedDosDate = 0x0021
 
 const crc32Table = buildCrc32Table()
 
@@ -43,19 +45,12 @@ function collectFiles(sourceDir) {
       if (entry.isDirectory()) {
         walk(absolute, relative)
       } else if (entry.isFile()) {
-        files.push({ absolute, relative, modified: statSync(absolute).mtime })
+        files.push({ absolute, relative })
       }
     }
   }
   walk(sourceDir, '')
   return files
-}
-
-function toDosDateTime(date) {
-  const year = Math.max(date.getFullYear(), 1980)
-  const time = (date.getHours() << 11) | (date.getMinutes() << 5) | (Math.floor(date.getSeconds() / 2) & 0x1f)
-  const day = ((year - 1980) << 9) | ((date.getMonth() + 1) << 5) | date.getDate()
-  return { time, date: day }
 }
 
 export function packZipDirectory(sourceDir, targetPath) {
@@ -71,7 +66,6 @@ export function packZipDirectory(sourceDir, targetPath) {
     const data = readFileSync(file.absolute)
     const compressed = deflateRawSync(data)
     const checksum = crc32(data)
-    const stamps = toDosDateTime(file.modified)
     const flags = /[^\x00-\x7f]/.test(file.relative) ? zipUTF8Flag : 0
 
     const localHeader = Buffer.alloc(30)
@@ -79,8 +73,8 @@ export function packZipDirectory(sourceDir, targetPath) {
     localHeader.writeUInt16LE(20, 4)
     localHeader.writeUInt16LE(flags, 6)
     localHeader.writeUInt16LE(zipMethodDeflate, 8)
-    localHeader.writeUInt16LE(stamps.time, 10)
-    localHeader.writeUInt16LE(stamps.date, 12)
+    localHeader.writeUInt16LE(zipFixedDosTime, 10)
+    localHeader.writeUInt16LE(zipFixedDosDate, 12)
     localHeader.writeUInt32LE(checksum, 14)
     localHeader.writeUInt32LE(compressed.length, 18)
     localHeader.writeUInt32LE(data.length, 22)
@@ -94,8 +88,8 @@ export function packZipDirectory(sourceDir, targetPath) {
     centralHeader.writeUInt16LE(20, 6)
     centralHeader.writeUInt16LE(flags, 8)
     centralHeader.writeUInt16LE(zipMethodDeflate, 10)
-    centralHeader.writeUInt16LE(stamps.time, 12)
-    centralHeader.writeUInt16LE(stamps.date, 14)
+    centralHeader.writeUInt16LE(zipFixedDosTime, 12)
+    centralHeader.writeUInt16LE(zipFixedDosDate, 14)
     centralHeader.writeUInt32LE(checksum, 16)
     centralHeader.writeUInt32LE(compressed.length, 20)
     centralHeader.writeUInt32LE(data.length, 24)
@@ -104,7 +98,7 @@ export function packZipDirectory(sourceDir, targetPath) {
     centralHeader.writeUInt16LE(0, 32)
     centralHeader.writeUInt16LE(0, 34)
     centralHeader.writeUInt16LE(0, 36)
-    centralHeader.writeUInt32LE(0, 38)
+    centralHeader.writeUInt16LE(0, 38)
     centralHeader.writeUInt32LE(offset, 42)
     centralParts.push(centralHeader, name)
 

@@ -1,55 +1,33 @@
-import path from 'node:path'
 import process from 'node:process'
-import { scriptArgs } from './lib/v5-cli-args.mjs'
-import { buildV5AppPackage, loadAppConfig, rootDir } from './lib/v5-app-packaging.mjs'
-
-const usageLine = [
-  '用法：node scripts/package-app.mjs [--no-build] [--out <dir>]',
-  '说明：装配 release 基础成品包（zip）；商店化由协议工具在协议目录 dist/ 完成。',
-].join('\n')
+import { buildV5AppPackage, loadAppConfig } from './lib/v5-app-packaging.mjs'
+import { assertVersionConsistency } from './lib/v5-app-versioning.mjs'
 
 function parseArgs(argv) {
-  const out = { noBuild: false, outDir: '' }
+  const out = { noBuild: false, outDir: '', stageDir: '' }
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]
-    if (arg === '-h' || arg === '--help') {
-      console.log(usageLine)
-      process.exit(0)
-    }
-    if (arg === '--out' && i + 1 < argv.length) {
-      const outDir = String(argv[++i] || '').trim()
-      if (!outDir) throw new Error('--out 不能为空')
-      out.outDir = path.resolve(rootDir, outDir)
-      continue
-    }
     if (arg === '--no-build') {
       out.noBuild = true
-      continue
+    } else if (arg === '--out-dir' && i + 1 < argv.length) {
+      out.outDir = String(argv[++i] || '').trim()
+    } else if (arg === '--stage-dir' && i + 1 < argv.length) {
+      out.stageDir = String(argv[++i] || '').trim()
+    } else {
+      throw new Error(`未知参数: ${arg}`)
     }
-    throw new Error(`未知参数: ${arg}`)
   }
   return out
 }
 
 async function main() {
-  const opts = parseArgs(scriptArgs(process.argv))
+  const opts = parseArgs(process.argv.slice(2))
+  await assertVersionConsistency()
   const config = await loadAppConfig()
-  const result = await buildV5AppPackage(config, {
-    noBuild: opts.noBuild,
-    ...(opts.outDir ? { outDir: opts.outDir } : {}),
-  })
-  console.log(JSON.stringify({
-    appId: result.appId,
-    version: result.version,
-    zipName: result.zipName,
-    zipPath: result.zipPath,
-    sha256: result.sha256,
-    sizeBytes: result.sizeBytes,
-    stageDir: result.stageDir,
-  }))
+  const result = await buildV5AppPackage(config, opts)
+  console.log(JSON.stringify(result, null, 2))
 }
 
-await main().catch(error => {
-  process.stderr.write(`${String(error?.message || error)}\n`)
-  process.exitCode = 1
+main().catch(error => {
+  console.error(`[package-app] ${error.message}`)
+  process.exit(1)
 })

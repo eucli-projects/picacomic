@@ -35,9 +35,11 @@ migrate_working_dir/
 .gradle-home/
 /build/
 
-# 平台接入构建产物
+# 平台接入构建产物与本机私有配置
 /dist-app/
 /.tmp/
+/launch/launch.local.json
+/dev/dev.local.json
 
 # Symbolication related
 app.*.symbols

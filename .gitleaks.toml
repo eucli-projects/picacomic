@@ -1,0 +1,41 @@
+# 通用静态密钥扫描基线（与 eucli-repo-base 对齐）。
+#
+# 显式继承 gitleaks 官方默认规则集，源码、测试与 Git 历史统一复用上游高置信度规则；
+# 严禁将测试目录整体加入白名单。路径正则统一使用 [\\/]，兼容 Windows 与 Git 路径。
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "仅排除通用临时缓存、锁文件与非文本编译产物；测试目录永不整体排除。"
+paths = [
+  # 通用临时、缓存与 Flutter 构建目录
+  '''(?:^|[\\/])\.tmp[\\/]''',
+  '''(?:^|[\\/])\.cache[\\/]''',
+  '''(?:^|[\\/])\.dart_tool[\\/]''',
+  '''(?:^|[\\/])build[\\/]''',
+  '''(?:^|[\\/])dist-app[\\/]''',
+
+  # 第三方包管理器锁文件哈希（非凭据）
+  '''(?:^|[\\/])Podfile\.lock$''',
+
+  # 非文本二进制产物
+  '''(?i)\.exe$''',
+  '''(?i)\.dll$''',
+  '''(?i)\.pdb$''',
+  '''(?i)\.ttf$''',
+  '''(?i)\.png$''',
+  '''(?i)\.ico$''',
+]
+
+[[allowlists]]
+description = "上游公开漫画站客户端协议固定公开签名盐常量 185Hcomic3PAPP7R（仅限对应两处协议文件与该公开字面值）。"
+condition = "AND"
+paths = [
+  '''(?:^|[\\/])backend[\\/]lib[\\/]server\.dart$''',
+  '''(?:^|[\\/])lib[\\/]network[\\/]jm_network[\\/]jm_network\.dart$''',
+]
+regexTarget = "line"
+regexes = [
+  '''(?:static\s+)?const\s+(?:kJmSecret|jmSecret)\s*=\s*['"]185Hcomic3PAPP7R['"]''',
+]
