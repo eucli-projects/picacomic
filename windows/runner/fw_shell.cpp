@@ -4,6 +4,7 @@
 #include <shellapi.h>
 
 #include <algorithm>
+#include <cwchar>
 #include <vector>
 
 #include "resource.h"
@@ -278,8 +279,8 @@ void FwShellBridge::HandleMethodCall(
 
   if (method == "destroyWindow") {
     RemoveTray();
-    ::DestroyWindow(hwnd_);
     result->Success();
+    ::DestroyWindow(hwnd_);
     return;
   }
 
