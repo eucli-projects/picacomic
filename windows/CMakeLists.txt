@@ -108,7 +108,8 @@ install(FILES "${AOT_LIBRARY}" DESTINATION "${INSTALL_BUNDLE_DATA_DIR}"
 
 # Shorten Visual Studio MSBuild tlog/state paths under build/windows/x64/ to prevent
 # Windows 260-char MAX_PATH failures (MSB3491) in nested multi-branch worktrees.
-file(WRITE "${CMAKE_BINARY_DIR}/Directory.Build.targets" [=[
+# Only rewrite when contents change so incremental MSBuild caches stay valid.
+set(_FW_DIR_BUILD_TARGETS [=[
 <Project>
   <PropertyGroup>
     <TLogLocation>$(IntDir)t\</TLogLocation>
@@ -117,3 +118,11 @@ file(WRITE "${CMAKE_BINARY_DIR}/Directory.Build.targets" [=[
   </PropertyGroup>
 </Project>
 ]=])
+set(_FW_DIR_BUILD_TARGETS_PATH "${CMAKE_BINARY_DIR}/Directory.Build.targets")
+set(_FW_EXISTING_DIR_BUILD_TARGETS "")
+if(EXISTS "${_FW_DIR_BUILD_TARGETS_PATH}")
+  file(READ "${_FW_DIR_BUILD_TARGETS_PATH}" _FW_EXISTING_DIR_BUILD_TARGETS)
+endif()
+if(NOT _FW_EXISTING_DIR_BUILD_TARGETS STREQUAL _FW_DIR_BUILD_TARGETS)
+  file(WRITE "${_FW_DIR_BUILD_TARGETS_PATH}" "${_FW_DIR_BUILD_TARGETS}")
+endif()

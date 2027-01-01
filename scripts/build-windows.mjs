@@ -63,10 +63,58 @@ export async function assertArtifactCovered(
   }
 }
 
+function extractGeneratedWindowsPlugins(cmakeContent) {
+  const plugins = []
+  for (const listName of ['FLUTTER_PLUGIN_LIST', 'FLUTTER_FFI_PLUGIN_LIST']) {
+    const match = cmakeContent.match(new RegExp(`list\\(APPEND\\s+${listName}\\s*([\\s\\S]*?)\\)`, 'm'))
+    if (!match) continue
+    for (const token of match[1].split(/\s+/)) {
+      const name = token.trim()
+      if (name && !name.startsWith('#')) plugins.push(name)
+    }
+  }
+  return plugins
+}
+
+export async function needsPubGet(baseDir = rootDir) {
+  const pkgConfigPath = path.join(baseDir, '.dart_tool', 'package_config.json')
+  const dartToolVersionPath = path.join(baseDir, '.dart_tool', 'version')
+  const pluginsDepsPath = path.join(baseDir, '.flutter-plugins-dependencies')
+  const symlinksDir = path.join(baseDir, 'windows', 'flutter', 'ephemeral', '.plugin_symlinks')
+  const generatedPluginsPath = path.join(baseDir, 'windows', 'flutter', 'generated_plugins.cmake')
+  try {
+    const [pkgStat, versionStat, pluginsDepsStat, yamlStat, lockStat, symlinksStat] = await Promise.all([
+      fs.stat(pkgConfigPath),
+      fs.stat(dartToolVersionPath),
+      fs.stat(pluginsDepsPath),
+      fs.stat(path.join(baseDir, 'pubspec.yaml')),
+      fs.stat(path.join(baseDir, 'pubspec.lock')),
+      fs.stat(symlinksDir),
+    ])
+    if (!symlinksStat.isDirectory()) return true
+    const newestInputMs = Math.max(yamlStat.mtimeMs, lockStat.mtimeMs)
+    if (pkgStat.mtimeMs <= newestInputMs || versionStat.mtimeMs <= newestInputMs || pluginsDepsStat.mtimeMs <= newestInputMs) {
+      return true
+    }
+    const generatedCmake = await fs.readFile(generatedPluginsPath, 'utf8')
+    const plugins = extractGeneratedWindowsPlugins(generatedCmake)
+    for (const pluginName of plugins) {
+      const targetCmake = path.join(symlinksDir, pluginName, 'windows', 'CMakeLists.txt')
+      const targetStat = await fs.stat(targetCmake)
+      if (!targetStat.isFile()) return true
+    }
+    return false
+  } catch {
+    return true
+  }
+}
+
 async function main() {
   const { profile } = parseArgs(process.argv.slice(2))
-  await run('flutter', ['pub', 'get', '--enforce-lockfile'], rootDir)
-  await run('flutter', ['build', 'windows', BUILD_FLAG_BY_PROFILE[profile]], rootDir)
+  if (await needsPubGet(rootDir)) {
+    await run('flutter', ['pub', 'get', '--enforce-lockfile'], rootDir)
+  }
+  await run('flutter', ['build', 'windows', BUILD_FLAG_BY_PROFILE[profile], '--no-pub'], rootDir)
 
   const outDir = path.join(rootDir, 'build', 'windows', 'x64', 'runner', OUTPUT_DIR_BY_PROFILE[profile])
   await assertArtifactCovered(outDir, profile)

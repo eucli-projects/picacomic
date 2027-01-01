@@ -23,11 +23,12 @@
 | [cmd/verify-testdata/](cmd/verify-testdata/README.md) | 造数目录与确定性/增量/守卫/回收验收及模板基线定制引导原子（含 `--static` 快检与 `--json`） | 校验测试数据生成器契约并在快检/全检中提醒接入真实业务造数主题时 |
 | [cmd/verify-repro-build/](cmd/verify-repro-build/README.md) | 双目录独立缓存逐字节 SHA-256 可复现构建验收原子 | 校验构建参数可复现性与工作区零污染时 |
 | [cmd/verify-benchmark/](cmd/verify-benchmark/README.md) | 预热多轮中位数/P95 与基线回归性能验收原子 | 验证绝对耗时上限或防止性能静默退化时 |
+| [cmd/verify-build-cache/](cmd/verify-build-cache/README.md) | 云端构建缓存配置与 CI/发版互通静态门禁原子 | 核对日常 CI 与发版流 Flutter/Go/Windows 原生构建缓存互通时 |
 | [general-verification-tools/](general-verification-tools/README.md) | 面向真实桌面产物的应用级黑盒验证原子目录（含 `verify-app-isolation`） | 执行真实桌面双开隔离与控制协议验收时 |
 
 ## 按仓定制占位入口
 
-以下 9 颗入口默认未实现，通过 `verify-placeholders` 接入 `verify-instances-local`；运行即打印适用条件、补全方向与丢弃说明（均支持 `--json`）：
+以下 8 颗入口默认未实现，通过 `verify-placeholders` 接入 `verify-instances-local`；运行即打印适用条件、补全方向与丢弃说明（均支持 `--json`）：
 
 | 占位入口 | 对应场景 |
 | --- | --- |
@@ -37,7 +38,6 @@
 | [cmd/verify-extension-install/](cmd/verify-extension-install/README.md) | 扩展安装、更新与破包拦截 |
 | [cmd/verify-subprocess-safety/](cmd/verify-subprocess-safety/README.md) | 子进程限流与进程树安全终止 |
 | [cmd/verify-security-policy/](cmd/verify-security-policy/README.md) | 安全策略判定验证 |
-| [cmd/verify-build-cache/](cmd/verify-build-cache/README.md) | 云端构建缓存配置与同仓互通 |
 | [cmd/verify-path-centralization/](cmd/verify-path-centralization/README.md) | 路径与文件名函数化归口（去硬拼接） |
 | [cmd/verify-visual-tokens/](cmd/verify-visual-tokens/README.md) | 视觉色号与间距设计令牌化（去硬编码） |
 
