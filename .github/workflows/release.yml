@@ -38,7 +38,7 @@ jobs:
           flutter-version: '3.47.6'
           channel: stable
           cache: true
-          cache-key: flutter-:os:-:channel:-:version:-:arch:-:hash:
+          cache-key: 'flutter-:os:-:channel:-:version:-:arch:-:hash:'
 
       - name: Configure Pub cache path
         shell: pwsh
