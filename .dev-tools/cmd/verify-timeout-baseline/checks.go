@@ -70,6 +70,11 @@ func auditRepoTimeoutBaseline(absRoot string) (ScanStats, []toolutil.Finding) {
 		if isNonTestJSTSFile(name) {
 			stats.JSTSFiles++
 			findings = append(findings, inspectJSTSTimeoutAntiPatterns(p, relSlash)...)
+			return nil
+		}
+		if isNonTestDartFile(relSlash, name) {
+			stats.DartFiles++
+			findings = append(findings, inspectDartTimeoutAntiPatterns(p, relSlash)...)
 		}
 		return nil
 	})

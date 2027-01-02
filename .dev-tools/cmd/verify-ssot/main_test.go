@@ -7,8 +7,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-
-	"picacomic-devtools/common/toolutil"
 )
 
 func writeTestFile(t *testing.T, root, rel, content string) {
@@ -22,61 +20,193 @@ func writeTestFile(t *testing.T, root, rel, content string) {
 	}
 }
 
-func TestVerifySSOTZeroManifestsPassesWithBaselineNotice(t *testing.T) {
-	dir := t.TempDir()
-	var stdout, stderr bytes.Buffer
-	code := run([]string{"--root", dir}, &stdout, &stderr)
-	if code != 0 {
-		t.Fatalf("expected exit 0, got %d (stderr=%q)", code, stderr.String())
-	}
-	if stderr.Len() != 0 {
-		t.Fatalf("expected empty stderr, got %q", stderr.String())
-	}
-	out := stdout.String()
-	if !strings.Contains(out, "[verify-ssot] PASS") {
-		t.Fatalf("expected PASS banner, got:\n%s", out)
-	}
-	if !strings.Contains(out, "[verify-ssot] 模板基线提示（通用基线已通过，仍须按本仓定制）：") {
-		t.Fatalf("expected baseline notice banner, got:\n%s", out)
-	}
-	if !strings.Contains(out, "    5. 派生索引与缓存：") {
-		t.Fatalf("expected 5 numbered checklist items, got:\n%s", out)
-	}
-}
-
-func TestVerifySSOTSingleManifestPasses(t *testing.T) {
-	dir := t.TempDir()
+func seedFlutterSSOTRepo(t *testing.T, dir string) {
+	t.Helper()
+	writeTestFile(t, dir, "fw-app.json", `{
+  "type": "desktop-app",
+  "id": "demo-app",
+  "name": "Demo App",
+  "versionSource": "release.json",
+  "package": {
+    "windowsExecutable": "demo_app.exe",
+    "icon": "assets/icon.svg"
+  }
+}`)
+	writeTestFile(t, dir, "release.json", `{"version": "1.2.3"}`)
+	writeTestFile(t, dir, "pubspec.yaml", "name: demo_app\nversion: 1.2.3+4\n")
 	writeTestFile(t, dir, "eucli-templates.json", `{
   "schemaVersion": 1,
-  "self": { "name": "demo-template", "version": "0.7.0" },
+  "self": { "name": "demo-app", "version": "1.2.3" },
   "templates": { "eucli-repo-base": "0.1.0" }
 }`)
-	var stdout, stderr bytes.Buffer
-	code := run([]string{"--root", dir, "--json"}, &stdout, &stderr)
-	if code != 0 {
-		t.Fatalf("expected exit 0, got %d (stderr=%q)", code, stderr.String())
-	}
-	var rep ssotReport
-	if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil {
-		t.Fatalf("invalid JSON: %v\n%s", err, stdout.String())
-	}
-	if !rep.Passed || rep.Status != "template_baseline" || rep.Version != "0.7.0" {
-		t.Fatalf("unexpected report: %+v", rep)
-	}
-	if len(rep.Checked) != 1 || rep.Checked[0].File != "eucli-templates.json" || rep.Checked[0].Field != "self.version" {
-		t.Fatalf("unexpected checked sources: %+v", rep.Checked)
-	}
-	if len(rep.Checklist) != 5 {
-		t.Fatalf("expected 5 checklist items, got %d", len(rep.Checklist))
-	}
-	// Also verify compatibility with toolutil.BaselineNoticeReport.
-	var notice toolutil.BaselineNoticeReport
-	if err := json.Unmarshal(stdout.Bytes(), &notice); err != nil {
-		t.Fatalf("should also unmarshal into BaselineNoticeReport: %v", err)
-	}
-	if notice.Name != "verify-ssot" || notice.Status != "template_baseline" || len(notice.Checklist) != 5 {
-		t.Fatalf("unexpected BaselineNoticeReport projection: %+v", notice)
-	}
+	writeTestFile(t, dir, "lib/main.dart", "void main() {}\n")
+}
+
+func TestVerifySSOTFailsLoudlyWhenFewerThanTwoManifests(t *testing.T) {
+	t.Run("zero manifests fails with SSOT-03", func(t *testing.T) {
+		dir := t.TempDir()
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"--root", dir}, &stdout, &stderr)
+		if code != 1 {
+			t.Fatalf("expected exit 1 when checked=0, got %d (stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "SSOT-03") {
+			t.Fatalf("expected SSOT-03 finding when checked=0, got:\n%s", stderr.String())
+		}
+	})
+
+	t.Run("single manifest fails with SSOT-03", func(t *testing.T) {
+		dir := t.TempDir()
+		writeTestFile(t, dir, "release.json", `{"version": "0.7.0"}`)
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"--root", dir, "--json"}, &stdout, &stderr)
+		if code != 1 {
+			t.Fatalf("expected exit 1 when checked=1, got %d (stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
+		}
+		var rep ssotReport
+		if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil {
+			t.Fatalf("invalid JSON: %v\n%s", err, stdout.String())
+		}
+		if rep.Passed || rep.Status != "failed" || len(rep.Checked) != 1 {
+			t.Fatalf("expected failed report with checked=1, got: %+v", rep)
+		}
+		if len(rep.Findings) == 0 || rep.Findings[0].RuleID != "SSOT-03" {
+			t.Fatalf("expected SSOT-03 finding, got: %+v", rep.Findings)
+		}
+	})
+}
+
+func TestVerifySSOTFlutterVersionAndIdentityPass(t *testing.T) {
+	t.Run("template repo with all four manifests passes cleanly without template notice", func(t *testing.T) {
+		dir := t.TempDir()
+		seedFlutterSSOTRepo(t, dir)
+
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"--root", dir}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("expected exit 0, got %d (stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
+		}
+		if strings.Contains(stdout.String(), "模板基线提示") {
+			t.Fatalf("finalized Flutter SSOT check must not print template baseline notice:\n%s", stdout.String())
+		}
+
+		stdout.Reset()
+		stderr.Reset()
+		code = run([]string{"--root", dir, "--json"}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("expected --json exit 0, got %d (stderr=%q)", code, stderr.String())
+		}
+		var rep ssotReport
+		if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil {
+			t.Fatalf("invalid JSON: %v\n%s", err, stdout.String())
+		}
+		if !rep.Passed || rep.Status != "passed" || rep.Version != "1.2.3" || len(rep.Checked) != 3 {
+			t.Fatalf("unexpected report: %+v", rep)
+		}
+		if len(rep.Identities) < 3 {
+			t.Fatalf("expected identity sources for fw-app/pubspec/eucli-templates, got: %+v", rep.Identities)
+		}
+	})
+
+	t.Run("downstream non-template Flutter app without eucli-templates self passes", func(t *testing.T) {
+		dir := t.TempDir()
+		seedFlutterSSOTRepo(t, dir)
+		writeTestFile(t, dir, "eucli-templates.json", `{
+  "schemaVersion": 1,
+  "templates": { "eucli-repo-base": "0.1.0", "v5-reference-app-flutter": "0.1.0" }
+}`)
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"--root", dir, "--json"}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("expected exit 0, got %d (stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
+		}
+		var rep ssotReport
+		if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil {
+			t.Fatalf("invalid JSON: %v", err)
+		}
+		if !rep.Passed || rep.Version != "1.2.3" || len(rep.Checked) != 2 {
+			t.Fatalf("expected 2 checked manifests (release.json + pubspec.yaml), got: %+v", rep)
+		}
+	})
+}
+
+func TestVerifySSOTFlutterIdentityAndMissingManifestFailures(t *testing.T) {
+	t.Run("rejects pubspec.yaml version drift against release.json", func(t *testing.T) {
+		dir := t.TempDir()
+		seedFlutterSSOTRepo(t, dir)
+		writeTestFile(t, dir, "pubspec.yaml", "name: demo_app\nversion: 1.2.4+5\n")
+
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"--root", dir}, &stdout, &stderr)
+		if code != 1 || !strings.Contains(stderr.String(), "SSOT-02") {
+			t.Fatalf("expected exit 1 + SSOT-02, got code=%d stderr=%s", code, stderr.String())
+		}
+	})
+
+	t.Run("rejects fw-app.json id mismatch against eucli-templates.json self.name", func(t *testing.T) {
+		dir := t.TempDir()
+		seedFlutterSSOTRepo(t, dir)
+		writeTestFile(t, dir, "eucli-templates.json", `{
+  "schemaVersion": 1,
+  "self": { "name": "wrong-id", "version": "1.2.3" },
+  "templates": {}
+}`)
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"--root", dir}, &stdout, &stderr)
+		if code != 1 || !strings.Contains(stderr.String(), "SSOT-04") {
+			t.Fatalf("expected exit 1 + SSOT-04 for self.name drift, got code=%d stderr=%s", code, stderr.String())
+		}
+	})
+
+	t.Run("rejects fw-app.json windowsExecutable mismatch against pubspec.yaml name", func(t *testing.T) {
+		dir := t.TempDir()
+		seedFlutterSSOTRepo(t, dir)
+		writeTestFile(t, dir, "pubspec.yaml", "name: drifted_pkg\nversion: 1.2.3+4\n")
+
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"--root", dir}, &stdout, &stderr)
+		if code != 1 || !strings.Contains(stderr.String(), "SSOT-04") {
+			t.Fatalf("expected exit 1 + SSOT-04 for pubspec name drift, got code=%d stderr=%s", code, stderr.String())
+		}
+	})
+
+	t.Run("rejects missing release.json referenced by fw-app.json versionSource", func(t *testing.T) {
+		dir := t.TempDir()
+		seedFlutterSSOTRepo(t, dir)
+		if err := os.Remove(filepath.Join(dir, "release.json")); err != nil {
+			t.Fatal(err)
+		}
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"--root", dir}, &stdout, &stderr)
+		if code != 1 || !strings.Contains(stderr.String(), "SSOT-03") {
+			t.Fatalf("expected exit 1 + SSOT-03 for missing versionSource release.json, got code=%d stderr=%s", code, stderr.String())
+		}
+	})
+
+	t.Run("rejects missing pubspec.yaml when fw-app.json and lib/ exist", func(t *testing.T) {
+		dir := t.TempDir()
+		seedFlutterSSOTRepo(t, dir)
+		if err := os.Remove(filepath.Join(dir, "pubspec.yaml")); err != nil {
+			t.Fatal(err)
+		}
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"--root", dir}, &stdout, &stderr)
+		if code != 1 || !strings.Contains(stderr.String(), "SSOT-03") {
+			t.Fatalf("expected exit 1 + SSOT-03 for missing pubspec.yaml, got code=%d stderr=%s", code, stderr.String())
+		}
+	})
+
+	t.Run("rejects pubspec.yaml missing version field alongside fw-app.json even when other manifests match", func(t *testing.T) {
+		dir := t.TempDir()
+		seedFlutterSSOTRepo(t, dir)
+		writeTestFile(t, dir, "pubspec.yaml", "name: demo_app\ndescription: no version line\n")
+
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"--root", dir}, &stdout, &stderr)
+		if code != 1 || !strings.Contains(stderr.String(), "SSOT-01") || !strings.Contains(stderr.String(), "pubspec.yaml") {
+			t.Fatalf("expected exit 1 + SSOT-01 referencing pubspec.yaml, got code=%d stderr=%s", code, stderr.String())
+		}
+	})
 }
 
 func TestVerifySSOTMultiManifestAllMatchPasses(t *testing.T) {
@@ -117,7 +247,7 @@ func TestVerifySSOTMismatchFailsExit1(t *testing.T) {
 		t.Fatalf("expected exit 1 on mismatch, got %d (stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
 	}
 	if stdout.Len() != 0 {
-		t.Fatalf("expected no baseline notice on failure, got stdout=%q", stdout.String())
+		t.Fatalf("expected empty stdout on failure, got stdout=%q", stdout.String())
 	}
 	errOut := stderr.String()
 	for _, want := range []string{"SSOT-02", "package.json", "1.0.0", "src-tauri/Cargo.toml", "1.0.1"} {
@@ -138,38 +268,6 @@ func TestVerifySSOTMismatchFailsExit1(t *testing.T) {
 	}
 	if rep.Passed || rep.Status != "failed" || len(rep.Findings) == 0 || len(rep.Checked) != 3 {
 		t.Fatalf("unexpected JSON mismatch report: %+v", rep)
-	}
-}
-
-func TestVerifySSOTNonTemplateEucliTemplatesSkipped(t *testing.T) {
-	dir := t.TempDir()
-	// Downstream non-template repo has no `self` field at all.
-	writeTestFile(t, dir, "eucli-templates.json", `{
-  "schemaVersion": 1,
-  "templates": { "eucli-repo-base": "0.1.0", "eucli-test-base": "0.7.0" }
-}`)
-	writeTestFile(t, dir, "package.json", `{"name":"app","version":"2.5.0"}`)
-	writeTestFile(t, dir, "version.json", `{"version":"2.5.0"}`)
-
-	var stdout, stderr bytes.Buffer
-	code := run([]string{"--root", dir, "--json"}, &stdout, &stderr)
-	if code != 0 {
-		t.Fatalf("expected exit 0, got %d (stderr=%q stdout=%q)", code, stderr.String(), stdout.String())
-	}
-	var rep ssotReport
-	if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil {
-		t.Fatalf("invalid JSON: %v", err)
-	}
-	if !rep.Passed || rep.Version != "2.5.0" || len(rep.Checked) != 2 {
-		t.Fatalf("expected eucli-templates.json without self to be skipped, got %+v", rep)
-	}
-
-	// Empty self.version should also be skipped cleanly.
-	writeTestFile(t, dir, "eucli-templates.json", `{"schemaVersion":1,"self":{"name":"x","version":""},"templates":{}}`)
-	stdout.Reset()
-	stderr.Reset()
-	if code := run([]string{"--root", dir, "--json"}, &stdout, &stderr); code != 0 {
-		t.Fatalf("expected exit 0 when self.version is empty, got %d", code)
 	}
 }
 
@@ -228,14 +326,6 @@ version = "0.0.2"
 	if !rep.Passed || rep.Version != "3.1.4" || len(rep.Checked) != 2 {
 		t.Fatalf("expected only version.json and pyproject.toml [project].version, got %+v", rep)
 	}
-
-	// Also verify inline table version = { workspace = true } is cleanly skipped.
-	writeTestFile(t, dir, "src-tauri/Cargo.toml", "[package]\nname = \"ws-member\"\nversion = { workspace = true }\n")
-	stdout.Reset()
-	stderr.Reset()
-	if code := run([]string{"--root", dir, "--json"}, &stdout, &stderr); code != 0 {
-		t.Fatalf("expected inline table workspace version to skip cleanly, got %d (stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
-	}
 }
 
 func TestVerifySSOTMalformedManifestFailFast(t *testing.T) {
@@ -247,6 +337,7 @@ func TestVerifySSOTMalformedManifestFailFast(t *testing.T) {
 		{name: "broken json", file: "package.json", content: `{"version": "1.0.0"`},
 		{name: "non-object json", file: "version.json", content: `["1.0.0"]`},
 		{name: "non-string version", file: "release.json", content: `{"version": 123}`},
+		{name: "broken fw-app.json", file: "fw-app.json", content: `{"id": 123}`},
 		{name: "broken self in templates", file: "eucli-templates.json", content: `{"schemaVersion":1,"self":"oops"}`},
 		{name: "broken toml header", file: "Cargo.toml", content: "[package\nversion = \"1.0.0\"\n"},
 		{name: "unclosed toml string", file: "src-tauri/Cargo.toml", content: "[package]\nversion = \"1.0.0\n"},
@@ -292,10 +383,25 @@ func TestVerifySSOTFlagsAndSelfRepoPass(t *testing.T) {
 
 	stdout.Reset()
 	stderr.Reset()
-	if code := run([]string{"--root", "../../.."}, &stdout, &stderr); code != 0 {
+	if code := run([]string{"--root", "../../..", "--json"}, &stdout, &stderr); code != 0 {
 		t.Fatalf("expected self-repo pass, got %d (stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
 	}
-	if !strings.Contains(stdout.String(), "eucli-templates.json") {
-		t.Fatalf("expected self-repo output to report eucli-templates.json, got:\n%s", stdout.String())
+	var rep ssotReport
+	if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil {
+		t.Fatalf("invalid self-repo JSON: %v\n%s", err, stdout.String())
+	}
+	minChecked := 2
+	if rawTpl, err := os.ReadFile(filepath.Join("..", "..", "..", "eucli-templates.json")); err == nil {
+		var tplMeta struct {
+			Self *struct {
+				Version string `json:"version"`
+			} `json:"self"`
+		}
+		if json.Unmarshal(rawTpl, &tplMeta) == nil && tplMeta.Self != nil && strings.TrimSpace(tplMeta.Self.Version) != "" {
+			minChecked = 3
+		}
+	}
+	if !rep.Passed || rep.Status != "passed" || len(rep.Checked) < minChecked {
+		t.Fatalf("expected self-repo to pass with >=%d version manifests, got: %+v", minChecked, rep)
 	}
 }

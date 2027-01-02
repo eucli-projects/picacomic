@@ -104,13 +104,41 @@ func TestFileLineCountLimitRule(t *testing.T) {
 		}
 	})
 
-	t.Run("enforces/legacy-ratchet-forbids-growth-beyond-cap", func(t *testing.T) {
+	t.Run("enforces/new-dart-files-strictly-reject-over-1000", func(t *testing.T) {
 		root := seedValidMiniRepo(t)
-		writeLines(t, root, "lib/network/picacg_network/methods.dart", "", 1040)
-		if findings := auditRepo(root); len(findings) > 0 {
-			t.Fatalf("expected 0 findings at ratchet cap, got: %+v", findings)
-		}
-		writeLines(t, root, "lib/network/picacg_network/methods.dart", "", 1041)
+		writeLines(t, root, "lib/fast_window/oversized.dart", "", 1001)
 		assertHitsRule(t, root, "SIZE-01")
+	})
+
+	t.Run("passes/exempts-dart-generated-suffixes-and-build-runner-header", func(t *testing.T) {
+		root := seedValidMiniRepo(t)
+		writeLines(t, root, "lib/models/user.g.dart", "part of 'user.dart';\n", 2500)
+		writeLines(t, root, "lib/models/user.freezed.dart", "part of 'user.dart';\n", 2500)
+		writeLines(t, root, "lib/l10n/messages.dart", "// GENERATED CODE - DO NOT MODIFY BY HAND\n", 2500)
+		if findings := auditRepo(root); len(findings) > 0 {
+			t.Fatalf("expected 0 findings for .g.dart/.freezed.dart/GENERATED CODE header, got: %+v", findings)
+		}
+	})
+
+	t.Run("enforces/ratchet-override-checked-before-isTestSourcePath", func(t *testing.T) {
+		prev := legacyFileSizeRatchet
+		t.Cleanup(func() { legacyFileSizeRatchet = prev })
+
+		legacyFileSizeRatchet = map[string]int{
+			"test/legacy_large_test.dart": 1700,
+			"test/tight_test.dart":        1200,
+		}
+
+		root := seedValidMiniRepo(t)
+		writeLines(t, root, "test/legacy_large_test.dart", "", 1700)
+		if findings := auditRepo(root); len(findings) > 0 {
+			t.Fatalf("expected ratcheted test file at 1700 lines to pass, got: %+v", findings)
+		}
+		writeLines(t, root, "test/legacy_large_test.dart", "", 1701)
+		assertHitsRule(t, root, "SIZE-01")
+
+		rootTight := seedValidMiniRepo(t)
+		writeLines(t, rootTight, "test/tight_test.dart", "", 1201)
+		assertHitsRule(t, rootTight, "SIZE-01")
 	})
 }

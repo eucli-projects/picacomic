@@ -427,3 +427,344 @@ jobs:
 		})
 	}
 }
+
+func TestCI03JobTimeoutMinutesRule(t *testing.T) {
+	t.Run("rejects runner job missing timeout-minutes in ci.yml", func(t *testing.T) {
+		root := seedValidMiniRepo(t)
+		writeMiniFile(t, root, ".github/workflows/ci.yml", `name: CI
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**/*.md']
+  pull_request:
+    branches: [main]
+    paths-ignore: ['**/*.md']
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+jobs:
+  verify-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+  package-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+`)
+		assertHitsRule(t, root, "CI-03")
+	})
+
+	t.Run("rejects commented-out or non-positive timeout-minutes in release.yml", func(t *testing.T) {
+		root := seedValidMiniRepo(t)
+		writeMiniFile(t, root, ".github/workflows/release.yml", `name: Release
+on:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: windows-latest
+    # timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+`)
+		assertHitsRule(t, root, "CI-03")
+
+		root2 := seedValidMiniRepo(t)
+		writeMiniFile(t, root2, ".github/workflows/release.yml", `name: Release
+on:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 0
+    steps:
+      - uses: actions/checkout@v7
+`)
+		assertHitsRule(t, root2, "CI-03")
+	})
+
+	t.Run("passes when all runner jobs have timeout-minutes and reusable caller jobs omit it", func(t *testing.T) {
+		root := seedValidMiniRepo(t)
+		writeMiniFile(t, root, ".github/workflows/ci.yml", `name: CI
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**/*.md']
+  pull_request:
+    branches: [main]
+    paths-ignore: ['**/*.md']
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+jobs:
+  verify-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+  package-windows:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+`)
+		writeMiniFile(t, root, ".github/workflows/release.yml", `name: Release
+on:
+  workflow_dispatch:
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+  publish:
+    needs: resolve
+    uses: eucli-projects/fast-window-release-workflows/.github/workflows/release-fw-app.yml@main
+`)
+		if findings := auditRepo(root); len(findings) > 0 {
+			t.Fatalf("expected 0 findings with valid timeouts and reusable caller job, got: %+v", findings)
+		}
+	})
+
+	t.Run("accepts timeout-minutes placed after steps and rejects step-only timeout-minutes", func(t *testing.T) {
+		root := seedValidMiniRepo(t)
+		writeMiniFile(t, root, ".github/workflows/release.yml", `name: Release
+on:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+    timeout-minutes: 25
+`)
+		if findings := auditRepo(root); len(findings) > 0 {
+			t.Fatalf("timeout-minutes after steps must pass CI-03, got: %+v", findings)
+		}
+
+		root2 := seedValidMiniRepo(t)
+		writeMiniFile(t, root2, ".github/workflows/release.yml", `name: Release
+on:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+        timeout-minutes: 5
+`)
+		assertHitsRule(t, root2, "CI-03")
+	})
+}
+
+func TestCI04GolangciLintPinnedVersionRule(t *testing.T) {
+	t.Run("rejects golangci-lint-action with version latest", func(t *testing.T) {
+		root := seedValidMiniRepo(t)
+		writeMiniFile(t, root, ".github/workflows/ci.yml", `name: CI
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**/*.md']
+jobs:
+  verify-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: golangci/golangci-lint-action@v9
+        with:
+          version: latest
+          install-only: true
+`)
+		assertHitsRule(t, root, "CI-04")
+	})
+
+	t.Run("rejects golangci-lint-action with omitted version and version-file", func(t *testing.T) {
+		root := seedValidMiniRepo(t)
+		writeMiniFile(t, root, ".github/workflows/ci.yml", `name: CI
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**/*.md']
+jobs:
+  verify-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: golangci/golangci-lint-action@v9
+        with:
+          install-only: true
+`)
+		assertHitsRule(t, root, "CI-04")
+	})
+
+	t.Run("passes when golangci-lint-action pins concrete version", func(t *testing.T) {
+		root := seedValidMiniRepo(t)
+		writeMiniFile(t, root, ".github/workflows/ci.yml", `name: CI
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**/*.md']
+jobs:
+  verify-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: golangci/golangci-lint-action@v9
+        with:
+          version: v2.16.0 # never use version: latest
+          working-directory: .dev-tools
+          install-only: true
+`)
+		if findings := auditRepo(root); len(findings) > 0 {
+			t.Fatalf("expected 0 findings with pinned golangci-lint version, got: %+v", findings)
+		}
+	})
+}
+
+func TestCI05EdmPinnedVersionRule(t *testing.T) {
+	t.Run("rejects edm /releases/latest/download in workflow and composite action", func(t *testing.T) {
+		root := seedValidMiniRepo(t)
+		writeMiniFile(t, root, ".github/workflows/ci.yml", `name: CI
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**/*.md']
+jobs:
+  verify-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Install edm
+        run: curl -fsSL https://github.com/eucli-projects/eucli-doc-manager/releases/latest/download/edm-linux-x86_64
+`)
+		assertHitsRule(t, root, "CI-05")
+
+		root2 := seedValidMiniRepo(t)
+		writeMiniFile(t, root2, ".github/actions/install-edm/action.yml", `name: Install edm
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: curl -fsSL https://github.com/eucli-projects/eucli-doc-manager/releases/latest/download/edm-linux-x86_64
+`)
+		assertHitsRule(t, root2, "CI-05")
+	})
+
+	t.Run("rejects unpinned edm_version in doc-check.yml reusable workflow call", func(t *testing.T) {
+		root := seedValidMiniRepo(t)
+		writeMiniFile(t, root, ".github/workflows/doc-check.yml", `name: Doc Check
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+jobs:
+  doc-check:
+    uses: eucli-projects/eucli-doc-manager/.github/workflows/reusable-doc-check.yml@main
+`)
+		assertHitsRule(t, root, "CI-05")
+
+		root2 := seedValidMiniRepo(t)
+		writeMiniFile(t, root2, ".github/workflows/doc-check.yml", `name: Doc Check
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+jobs:
+  doc-check:
+    uses: eucli-projects/eucli-doc-manager/.github/workflows/reusable-doc-check.yml@main
+    with:
+      edm_version: latest
+`)
+		assertHitsRule(t, root2, "CI-05")
+		ci05Count := 0
+		for _, f := range auditRepo(root2) {
+			if f.RuleID == "CI-05" {
+				ci05Count++
+			}
+		}
+		if ci05Count != 1 {
+			t.Fatalf("expected exactly 1 CI-05 finding for explicit edm_version: latest, got %d", ci05Count)
+		}
+	})
+
+	t.Run("does not misattribute unrelated tool latest download URL to edm", func(t *testing.T) {
+		root := seedValidMiniRepo(t)
+		writeMiniFile(t, root, ".github/workflows/ci.yml", `name: CI
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**/*.md']
+jobs:
+  verify-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Install pinned edm
+        run: curl -fsSL https://github.com/eucli-projects/eucli-doc-manager/releases/download/eucli-doc-manager-v0.4.0/edm-linux-x86_64
+      - name: Fetch unrelated tool
+        run: curl -fsSL https://github.com/example/other-tool/releases/latest/download/other-tool
+`)
+		if findings := auditRepo(root); len(findings) > 0 {
+			t.Fatalf("unrelated /releases/latest/download must not trigger CI-05, got: %+v", findings)
+		}
+	})
+
+	t.Run("passes when edm release tag and reusable edm_version are pinned", func(t *testing.T) {
+		root := seedValidMiniRepo(t)
+		writeMiniFile(t, root, ".github/workflows/doc-check.yml", `name: Doc Check
+on:
+  push:
+    branches: [main]
+    paths: ['**/*.md', 'docs/**']
+  pull_request:
+    branches: [main]
+    paths: ['**/*.md', 'docs/**']
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+jobs:
+  doc-check:
+    uses: eucli-projects/eucli-doc-manager/.github/workflows/reusable-doc-check.yml@main
+    with:
+      edm_version: '0.4.0'
+`)
+		writeMiniFile(t, root, ".github/actions/install-edm/action.yml", `name: Install edm
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: curl -fsSL https://github.com/eucli-projects/eucli-doc-manager/releases/download/eucli-doc-manager-v0.4.0/edm-linux-x86_64
+`)
+		if findings := auditRepo(root); len(findings) > 0 {
+			t.Fatalf("expected 0 findings with pinned edm version, got: %+v", findings)
+		}
+	})
+}

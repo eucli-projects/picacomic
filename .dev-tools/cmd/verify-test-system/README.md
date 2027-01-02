@@ -6,13 +6,11 @@
 
 ## 覆盖维度
 
-- 导入与物理隔离（产品禁引工具、`.dev-tools/` 与仓根 `tools/`/`plugins/` 同级子目录禁互引、工具禁引宿主内部包、编排器禁直引原子包）；
+- 导入与物理隔离（`ISO-01/02/03` 产品禁引工具、同级子目录禁互引、工具禁引宿主内部包、编排器禁直引原子包，以及 `ISO-04` 动态校验 `lib/fast_window/` 零反向导入同级 `lib/*` 或 `lib/main.dart`）；
 - 原子独立性、自测存在性、密钥脱敏、`edm` 三级定位与 `eucli-run.json` 分层路由；
-- `.golangci.yml` v2（守护 Go `.dev-tools` 与仓内 Go 模块）、`.gitleaks.toml`、`.gitattributes`、`eucli-templates.json` 模板版本印记与 `.github/workflows/*.yml` 合规性（含 `CI-01` 并发组区分 `github.event_name`、`CI-02` 禁止功能分支 `push` 与 `pull_request` 双触发）；
-- 跨语言单文件行数上限门禁 `SIZE-01`（生产代码 `<= 1000` 行、测试代码 `<= 1500` 行，自动跳过生成文件、非代码资产与构建缓存目录）；
+- `.golangci.yml` v2（守护 Go `.dev-tools` 与仓内 Go 模块）、`.gitleaks.toml`、`.gitattributes`、`eucli-templates.json` 模板版本印记与 `.github/workflows/*.yml` 合规性（`CI-01` 并发组区分 `github.event_name`、`CI-02` 禁止功能分支双触发、`CI-03` 强制作业 `timeout-minutes`、`CI-04` 锁定 `golangci-lint` 版本、`CI-05` 锁定 `edm` 版本）；
+- 跨语言单文件行数上限门禁 `SIZE-01`（生产代码 `<= 1000` 行、测试代码 `<= 1500` 行，外来存量大文件单调棘轮只允许缩减、禁止再膨胀，自动跳过生成文件与构建缓存目录）；
 - 文档一跳直达与命名隔离、零 AI 污染文件、零硬编码宿主机路径、零已提交数据库夹具与造数确定性约束。
-
-> 注：技术栈边界受限的静态检查已拆分为平级「通用基线 + 模板提示」原子：`verify-lint-baseline`（多栈 Lint 配置 `LINT-09/10/11`）与 `verify-timeout-baseline`（防硬编码超时 `AP-01`）。
 
 ## 调用方式
 

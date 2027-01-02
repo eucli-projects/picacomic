@@ -1,8 +1,16 @@
 > 归属：[开发工具总索引](../../README.md)
 
-# `eucli-testdata`：测试数据即代码生成器
+# `eucli-testdata`：Flutter FastWindow 确定性测试数据生成器
 
-按「必备基底 + 主题原子 + 自由预设 + 冻结故障样本」三层结构生成确定性测试数据，支持全新铺底、防重增量追加、重置与安全清理。**强烈推荐有状态项目在日常开发、UI 联调、压测与 Bug 复现时优先使用本工具造干净隔离数据，替代手搓临时数据。**
+按「必备便携基底 + 主题原子 + 场景预设 + 冻结故障样本」生成与 `lib/fast_window/` 运行时契约完全一致的可逐字节复现 Flutter FastWindow 状态测试数据，支持全新铺底、防重增量追加、重置与安全清理。
+
+## 内置 Flutter FastWindow 状态样本
+
+- `minimal` / `showcase` / `stress`：最小可启动 `user-data/shared_preferences.json` 与实例根 `window-bounds.json` 基底、高危边缘语料及受控随机批次。
+- `corrupt-shared-prefs`：冻结独立的截断损坏 `user-data/shared_preferences.json` 故障恢复样本。
+- `legacy-window-bounds`：实例根屏外/超小尺寸 `window-bounds.json`（严格五字段 `{x, y, width, height, maximized}`）边界纠偏样本。
+- `override-launch-config`：实例根 `launch.local.json`（严格仅含 `LaunchConfig` 允许的 `instance` 与 Windows 绝对路径 `dataDir`）覆写配置样本。
+- `multi-instance-state`：实例根活跃 `single-instance.json` 单实例控制端口与令牌元数据样本。
 
 ## 定位与禁区
 

@@ -7,8 +7,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-
-	"picacomic-devtools/common/toolutil"
 )
 
 func writeTestFile(t *testing.T, root, rel, content string) {
@@ -75,11 +73,8 @@ func assertPassesWithBaselineNotice(t *testing.T, root string, wantGo, wantJSTS 
 	if !strings.Contains(out, "[verify-timeout-baseline] PASS:") {
 		t.Fatalf("expected PASS banner, got:\n%s", out)
 	}
-	if !strings.Contains(out, "[verify-timeout-baseline] 模板基线提示（通用基线已通过，仍须按本仓定制）：防一刀切硬编码超时基线") {
-		t.Fatalf("expected baseline notice banner, got:\n%s", out)
-	}
-	if !strings.Contains(out, "    3. 长任务活性管理：") {
-		t.Fatalf("expected 3 numbered checklist items, got:\n%s", out)
+	if strings.Contains(out, "模板基线提示") {
+		t.Fatalf("finalized Flutter timeout baseline must not print template baseline notice, got:\n%s", out)
 	}
 
 	stdout.Reset()
@@ -92,24 +87,14 @@ func assertPassesWithBaselineNotice(t *testing.T, root string, wantGo, wantJSTS 
 	if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil {
 		t.Fatalf("invalid JSON: %v\n%s", err, stdout.String())
 	}
-	if !rep.Passed || rep.Status != toolutil.BaselineNoticeStatusTemplate {
-		t.Fatalf("expected template_baseline pass report, got: %+v", rep)
+	if !rep.Passed || rep.Status != "passed" {
+		t.Fatalf("expected finalized pass report, got: %+v", rep)
 	}
 	if wantGo >= 0 && rep.Scanned.GoFiles != wantGo {
 		t.Fatalf("expected goFiles=%d, got %d", wantGo, rep.Scanned.GoFiles)
 	}
 	if wantJSTS >= 0 && rep.Scanned.JSTSFiles != wantJSTS {
 		t.Fatalf("expected jstsFiles=%d, got %d", wantJSTS, rep.Scanned.JSTSFiles)
-	}
-	if len(rep.Checklist) != 3 {
-		t.Fatalf("expected 3 checklist items, got %d", len(rep.Checklist))
-	}
-	var notice toolutil.BaselineNoticeReport
-	if err := json.Unmarshal(stdout.Bytes(), &notice); err != nil {
-		t.Fatalf("report must project cleanly into BaselineNoticeReport: %v", err)
-	}
-	if notice.Name != "verify-timeout-baseline" || notice.Status != toolutil.BaselineNoticeStatusTemplate {
-		t.Fatalf("unexpected BaselineNoticeReport projection: %+v", notice)
 	}
 	return rep
 }
@@ -362,7 +347,7 @@ func TestFlagsAndSelfRepoPass(t *testing.T) {
 	}
 
 	rep := assertPassesWithBaselineNotice(t, "../../..", -1, -1)
-	if rep.Scanned.GoFiles == 0 {
-		t.Fatalf("expected self-repo scan to inspect >0 Go files, got %+v", rep.Scanned)
+	if rep.Scanned.GoFiles == 0 || rep.Scanned.DartFiles == 0 {
+		t.Fatalf("expected self-repo scan to inspect >0 Go and Dart files, got %+v", rep.Scanned)
 	}
 }

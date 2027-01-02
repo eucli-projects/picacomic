@@ -7,8 +7,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-
-	"picacomic-devtools/common/toolutil"
 )
 
 func writeTestFile(t *testing.T, root, rel, content string) {
@@ -75,11 +73,8 @@ func assertPassesWithBaselineNotice(t *testing.T, root string, wantChecked int) 
 	if !strings.Contains(out, "[verify-lint-baseline] PASS:") {
 		t.Fatalf("expected PASS banner, got:\n%s", out)
 	}
-	if !strings.Contains(out, "[verify-lint-baseline] 模板基线提示（通用基线已通过，仍须按本仓定制）：多栈严格 Lint 配置基线") {
-		t.Fatalf("expected baseline notice banner, got:\n%s", out)
-	}
-	if !strings.Contains(out, "    3. 子项目覆盖确认：") {
-		t.Fatalf("expected 3 numbered checklist items, got:\n%s", out)
+	if strings.Contains(out, "模板基线提示") {
+		t.Fatalf("finalized Flutter lint baseline must not print template baseline notice, got:\n%s", out)
 	}
 
 	stdout.Reset()
@@ -92,21 +87,11 @@ func assertPassesWithBaselineNotice(t *testing.T, root string, wantChecked int) 
 	if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil {
 		t.Fatalf("invalid JSON: %v\n%s", err, stdout.String())
 	}
-	if !rep.Passed || rep.Status != toolutil.BaselineNoticeStatusTemplate {
-		t.Fatalf("expected template_baseline pass report, got: %+v", rep)
+	if !rep.Passed || rep.Status != "passed" {
+		t.Fatalf("expected finalized pass report, got: %+v", rep)
 	}
 	if wantChecked >= 0 && len(rep.Checked) != wantChecked {
 		t.Fatalf("expected checked=%d, got %d (%+v)", wantChecked, len(rep.Checked), rep.Checked)
-	}
-	if len(rep.Checklist) != 3 {
-		t.Fatalf("expected 3 checklist items, got %d", len(rep.Checklist))
-	}
-	var notice toolutil.BaselineNoticeReport
-	if err := json.Unmarshal(stdout.Bytes(), &notice); err != nil {
-		t.Fatalf("report must project cleanly into BaselineNoticeReport: %v", err)
-	}
-	if notice.Name != "verify-lint-baseline" || notice.Status != toolutil.BaselineNoticeStatusTemplate {
-		t.Fatalf("unexpected BaselineNoticeReport projection: %+v", notice)
 	}
 	return rep
 }
@@ -651,5 +636,15 @@ func TestFlagsAndSelfRepoPass(t *testing.T) {
 		}
 	}
 
-	assertPassesWithBaselineNotice(t, "../../..", -1)
+	rep := assertPassesWithBaselineNotice(t, "../../..", -1)
+	foundDart := false
+	for _, cfg := range rep.Checked {
+		if cfg.Stack == "dart" && cfg.File == "analysis_options.yaml" {
+			foundDart = true
+			break
+		}
+	}
+	if !foundDart {
+		t.Fatalf("expected self-repo to check dart analysis_options.yaml, got: %+v", rep.Checked)
+	}
 }

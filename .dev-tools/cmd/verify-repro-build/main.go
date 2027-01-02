@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -31,15 +32,24 @@ const (
 var validEnvVarNameRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 type reproOptions struct {
-	root          string
-	modRel        string
-	pkgPath       string
-	probeFlag     string
-	probeExplicit bool
-	buildCmd      string
-	outputRel     string
-	outDirEnv     string
-	workDirRel    string
+	root           string
+	modRel         string
+	pkgPath        string
+	probeFlag      string
+	probeExplicit  bool
+	buildCmd       string
+	outputRel      string
+	outDirEnv      string
+	workDirRel     string
+	zipEntriesOnly bool
+}
+
+type flutterPackageSpec struct {
+	appID      string
+	version    string
+	winExe     string
+	zipName    string
+	releaseExe string
 }
 
 func main() {
@@ -58,10 +68,24 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	if strings.TrimSpace(opts.buildCmd) != "" || strings.TrimSpace(opts.outputRel) != "" {
+	hasGeneric := strings.TrimSpace(opts.buildCmd) != "" || strings.TrimSpace(opts.outputRel) != ""
+	hasExplicitGo := strings.TrimSpace(opts.modRel) != "" || strings.TrimSpace(opts.pkgPath) != ""
+
+	if hasGeneric {
 		return runGenericMode(absRoot, opts, stdout, stderr)
 	}
-	return runGoDefaultMode(absRoot, opts, stdout, stderr)
+	if hasExplicitGo {
+		return runExplicitGoMode(absRoot, opts, stdout, stderr)
+	}
+	if isFlutterPackageRepo(absRoot) {
+		return runFlutterPackageMode(absRoot, opts, stdout, stderr)
+	}
+
+	_, _ = fmt.Fprintf(
+		stderr,
+		"[verify-repro-build] 未检测到 Flutter 打包清单 (fw-app.json + scripts/package-app.mjs)，且未指定构建目标；请传入 --build-cmd + --output，或显式指定 --module-dir + --pkg\n",
+	)
+	return 2
 }
 
 func parseReproFlags(args []string, stdout, stderr io.Writer) (reproOptions, int, bool) {
@@ -69,15 +93,16 @@ func parseReproFlags(args []string, stdout, stderr io.Writer) (reproOptions, int
 	fs.SetOutput(stderr)
 	var opts reproOptions
 	fs.StringVar(&opts.root, "root", ".", "目标仓库根目录")
-	fs.StringVar(&opts.modRel, "module-dir", ".dev-tools", "Go 默认模式：模块相对路径（默认 .dev-tools，下游业务仓可改为 .）")
-	fs.StringVar(&opts.pkgPath, "pkg", "./cmd/run-actions", "Go 默认模式：目标 main 包路径")
-	fs.StringVar(&opts.probeFlag, "probe-arg", "--help", "产物健康探针参数（Go 模式默认 --help，留空跳过；通用模式须显式传入才执行）")
+	fs.StringVar(&opts.modRel, "module-dir", "", "显式 Go 模式：模块相对路径（须与 --pkg 同时指定，如 .dev-tools）")
+	fs.StringVar(&opts.pkgPath, "pkg", "", "显式 Go 模式：目标 main 包路径（须与 --module-dir 同时指定，如 ./cmd/run-actions）")
+	fs.StringVar(&opts.probeFlag, "probe-arg", "--help", "产物健康探针参数（显式 Go 模式默认 --help，留空跳过；通用模式须显式传入才执行）")
 	fs.StringVar(&opts.buildCmd, "build-cmd", "", "通用模式：可复现构建命令（配合 --output 使用，在两处隔离输出目录各执行一次）")
 	fs.StringVar(&opts.outputRel, "output", "", "通用模式：相对隔离输出目录的产物路径（支持常规文件及 .zip/.tar.gz/.tgz 归档）")
 	fs.StringVar(&opts.outDirEnv, "out-dir-env", defaultOutDirEnvVar, "通用模式：注入隔离输出目录路径的环境变量名")
 	fs.StringVar(&opts.workDirRel, "work-dir", ".", "通用模式：相对 --root 的构建工作目录")
+	fs.BoolVar(&opts.zipEntriesOnly, "zip-entries-only", false, "仅针对 .zip 产物显式放宽外层容器/时间戳差异，仍严格校验条目顺序、大小与逐项 SHA-256（默认要求整个 ZIP 逐字节 SHA-256 一致）")
 	fs.Usage = func() {
-		_, _ = fmt.Fprintf(stdout, "用法: verify-repro-build [选项]\n\n在两处独立临时输出目录与独立编译缓存下双次构建并核验 SHA-256 逐字节一致（支持默认 Go 模式与 --build-cmd 通用文件/归档模式）。\n")
+		_, _ = fmt.Fprintf(stdout, "用法: verify-repro-build [选项]\n\n在两处独立临时输出目录与独立缓存下双次构建并核验产物 SHA-256 逐字节一致（支持 Flutter Windows 确定性 ZIP 打包默认模式、--build-cmd + --output 通用模式及显式 --module-dir + --pkg Go 模式）。\n")
 		fs.SetOutput(stdout)
 		fs.PrintDefaults()
 	}
@@ -95,7 +120,186 @@ func parseReproFlags(args []string, stdout, stderr io.Writer) (reproOptions, int
 	return opts, 0, false
 }
 
-func runGoDefaultMode(absRoot string, opts reproOptions, stdout, stderr io.Writer) int {
+func isFlutterPackageRepo(absRoot string) bool {
+	return toolutil.PathFileExists(filepath.Join(absRoot, "fw-app.json")) &&
+		toolutil.PathFileExists(filepath.Join(absRoot, "scripts", "package-app.mjs"))
+}
+
+func loadFlutterPackageSpec(absRoot string) (flutterPackageSpec, error) {
+	rawApp, err := os.ReadFile(filepath.Join(absRoot, "fw-app.json"))
+	if err != nil {
+		return flutterPackageSpec{}, fmt.Errorf("读取 fw-app.json 失败: %w", err)
+	}
+	var fwApp struct {
+		ID            string `json:"id"`
+		VersionSource string `json:"versionSource"`
+		Package       struct {
+			WindowsExecutable string `json:"windowsExecutable"`
+		} `json:"package"`
+	}
+	if err := json.Unmarshal(rawApp, &fwApp); err != nil {
+		return flutterPackageSpec{}, fmt.Errorf("解析 fw-app.json 失败: %w", err)
+	}
+	appID := strings.TrimSpace(fwApp.ID)
+	winExe := strings.TrimSpace(fwApp.Package.WindowsExecutable)
+	verSrc := strings.TrimSpace(fwApp.VersionSource)
+	if verSrc == "" {
+		verSrc = "release.json"
+	}
+	if appID == "" || winExe == "" {
+		return flutterPackageSpec{}, errors.New("fw-app.json 缺少 id 或 package.windowsExecutable")
+	}
+
+	rawVer, err := os.ReadFile(filepath.Join(absRoot, filepath.FromSlash(verSrc)))
+	if err != nil {
+		return flutterPackageSpec{}, fmt.Errorf("读取版本清单 %s 失败: %w", verSrc, err)
+	}
+	var verDoc struct {
+		Version string `json:"version"`
+	}
+	if err := json.Unmarshal(rawVer, &verDoc); err != nil || strings.TrimSpace(verDoc.Version) == "" {
+		return flutterPackageSpec{}, fmt.Errorf("版本清单 %s 缺少合法 version 字段", verSrc)
+	}
+	version := strings.TrimSpace(verDoc.Version)
+	releaseExe := resolveFlutterReleaseExeFromBuildConfig(absRoot, winExe)
+	return flutterPackageSpec{
+		appID:      appID,
+		version:    version,
+		winExe:     winExe,
+		zipName:    fmt.Sprintf("%s-%s-windows.zip", appID, version),
+		releaseExe: releaseExe,
+	}, nil
+}
+
+func resolveFlutterReleaseExeFromBuildConfig(absRoot, winExe string) string {
+	fallback := filepath.Join("build", "windows", "x64", "runner", "Release", winExe)
+	raw, err := os.ReadFile(filepath.Join(absRoot, "fw-app.build.json"))
+	if err != nil {
+		return fallback
+	}
+	var buildCfg struct {
+		Profiles struct {
+			Release struct {
+				Files []struct {
+					From string `json:"from"`
+					To   string `json:"to"`
+				} `json:"files"`
+			} `json:"release"`
+		} `json:"profiles"`
+	}
+	if err := json.Unmarshal(raw, &buildCfg); err != nil {
+		return fallback
+	}
+	wantTo := filepath.ToSlash(filepath.Clean(winExe))
+	for _, entry := range buildCfg.Profiles.Release.Files {
+		toNorm := filepath.ToSlash(filepath.Clean(strings.TrimSpace(entry.To)))
+		fromNorm := strings.TrimSpace(entry.From)
+		if toNorm == wantTo && fromNorm != "" {
+			return filepath.FromSlash(filepath.Clean(fromNorm))
+		}
+	}
+	return fallback
+}
+
+func runFlutterPackageMode(absRoot string, opts reproOptions, stdout, stderr io.Writer) int {
+	spec, err := loadFlutterPackageSpec(absRoot)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "[verify-repro-build] %v\n", err)
+		return 1
+	}
+
+	releaseExeAbs := filepath.Join(absRoot, spec.releaseExe)
+	if !toolutil.PathFileExists(releaseExeAbs) {
+		_, _ = fmt.Fprintf(
+			stderr,
+			"[verify-repro-build] FAIL: 未检测到 Windows Release 构建产物 (%s)；请先执行 stage-app / package 构建，或显式传入 --build-cmd + --output / --module-dir + --pkg\n",
+			filepath.ToSlash(spec.releaseExe),
+		)
+		return 1
+	}
+
+	sess, err := newReproSession(absRoot)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "[verify-repro-build] 创建隔离会话失败: %v\n", err)
+		return 1
+	}
+	defer func() { _ = sess.Close() }()
+
+	outDirA := filepath.Join(sess.TempDir, "pkg-out-a")
+	outDirB := filepath.Join(sess.TempDir, "pkg-out-b")
+	stageA := filepath.Join(sess.TempDir, "stage-a")
+	stageB := filepath.Join(sess.TempDir, "stage-b")
+
+	if err := runFlutterPackageOnce(absRoot, outDirA, stageA); err != nil {
+		sess.MarkFailed()
+		_, _ = fmt.Fprintf(stderr, "[verify-repro-build] 首次确定性打包失败: %v\n", err)
+		return 1
+	}
+	if err := runFlutterPackageOnce(absRoot, outDirB, stageB); err != nil {
+		sess.MarkFailed()
+		_, _ = fmt.Fprintf(stderr, "[verify-repro-build] 二次确定性打包失败: %v\n", err)
+		return 1
+	}
+
+	zipA := filepath.Join(outDirA, spec.zipName)
+	zipB := filepath.Join(outDirB, spec.zipName)
+	cmp, err := compareArtifactsWithOptions(zipA, zipB, compareOptions{zipEntriesOnly: opts.zipEntriesOnly})
+	if err != nil {
+		sess.MarkFailed()
+		_, _ = fmt.Fprintf(stderr, "[verify-repro-build] FAIL output=%s: %v\n", spec.zipName, err)
+		return 1
+	}
+	if !cmp.Matches() {
+		sess.MarkFailed()
+		reportArtifactDrift(stderr, spec.zipName, cmp)
+		return 1
+	}
+	if err := sess.VerifyZeroPollution(); err != nil {
+		sess.MarkFailed()
+		_, _ = fmt.Fprintf(stderr, "[verify-repro-build] FAIL (zero-pollution): %v\n", err)
+		return 1
+	}
+	_, _ = fmt.Fprintf(
+		stdout,
+		"[verify-repro-build] PASS output=%s format=%s entries=%d sha256=%s\n",
+		spec.zipName, cmp.ArchiveFormat, cmp.EntryCount, cmp.SHA256A,
+	)
+	return 0
+}
+
+func runFlutterPackageOnce(absRoot, outDir, stageDir string) error {
+	for _, dir := range []string{outDir, stageDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), reproBuildTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(
+		ctx,
+		"node",
+		filepath.Join("scripts", "package-app.mjs"),
+		"--no-build",
+		"--out-dir", outDir,
+		"--stage-dir", stageDir,
+	)
+	cmd.Dir = absRoot
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func runExplicitGoMode(absRoot string, opts reproOptions, stdout, stderr io.Writer) int {
+	if strings.TrimSpace(opts.modRel) == "" || strings.TrimSpace(opts.pkgPath) == "" {
+		_, _ = fmt.Fprintf(stderr, "[verify-repro-build] 显式 Go 模式须同时指定 --module-dir 与 --pkg\n")
+		return 2
+	}
+	if opts.zipEntriesOnly {
+		_, _ = fmt.Fprintf(stderr, "[verify-repro-build] --zip-entries-only 仅支持 .zip 归档产物\n")
+		return 2
+	}
+
 	modDir := filepath.Join(absRoot, filepath.FromSlash(opts.modRel))
 	if _, err := os.Stat(filepath.Join(modDir, "go.mod")); err != nil {
 		_, _ = fmt.Fprintf(stderr, "[verify-repro-build] 模块目录 %q 缺少 go.mod\n", modDir)
@@ -191,7 +395,7 @@ func runGenericMode(absRoot string, opts reproOptions, stdout, stderr io.Writer)
 
 	artA := filepath.Join(outDirA, filepath.FromSlash(cleanOutput))
 	artB := filepath.Join(outDirB, filepath.FromSlash(cleanOutput))
-	cmp, err := compareArtifacts(artA, artB)
+	cmp, err := compareArtifactsWithOptions(artA, artB, compareOptions{zipEntriesOnly: opts.zipEntriesOnly})
 	if err != nil {
 		sess.MarkFailed()
 		_, _ = fmt.Fprintf(stderr, "[verify-repro-build] FAIL output=%s: %v\n", cleanOutput, err)
@@ -240,6 +444,9 @@ func validateGenericOptions(absRoot string, opts reproOptions) (string, string, 
 	cleanOut := filepath.ToSlash(filepath.Clean(filepath.FromSlash(rawOut)))
 	if cleanOut == "." || cleanOut == ".." || strings.HasPrefix(cleanOut, "../") {
 		return "", "", fmt.Errorf("--output 不得越界逃逸输出目录: %q", rawOut)
+	}
+	if opts.zipEntriesOnly && detectArchiveFormat(cleanOut) != "zip" {
+		return "", "", fmt.Errorf("--zip-entries-only 仅支持 .zip 归档产物: %q", cleanOut)
 	}
 	if !validEnvVarNameRe.MatchString(strings.TrimSpace(opts.outDirEnv)) {
 		return "", "", fmt.Errorf("--out-dir-env 环境变量名非法: %q", opts.outDirEnv)
