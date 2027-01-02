@@ -1,0 +1,75 @@
+name: Install Verified gitleaks
+description: Download a pinned gitleaks release binary, verify SHA-256 checksum, and add it to GITHUB_PATH (Linux & Windows).
+
+inputs:
+  version:
+    description: Pinned gitleaks version without leading v (e.g. 8.30.1)
+    required: false
+    default: '8.30.1'
+
+runs:
+  using: composite
+  steps:
+    - name: Install verified gitleaks (Linux)
+      if: runner.os == 'Linux'
+      shell: bash
+      env:
+        GITLEAKS_VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        ver="${GITLEAKS_VERSION#v}"
+        if [ -z "$ver" ] || [ "$ver" = "latest" ]; then
+          echo "gitleaks version must be pinned (got: '${GITLEAKS_VERSION}')" >&2
+          exit 1
+        fi
+        tmp_dir="$(mktemp -d)"
+        trap 'rm -rf "$tmp_dir"' EXIT
+        archive="gitleaks_${ver}_linux_x64.tar.gz"
+        base="https://github.com/gitleaks/gitleaks/releases/download/v${ver}"
+        curl -fsSL "${base}/${archive}" -o "${tmp_dir}/${archive}"
+        curl -fsSL "${base}/gitleaks_${ver}_checksums.txt" -o "${tmp_dir}/checksums.txt"
+        expected="$(awk -v f="${archive}" '{gsub(/^\*/, "", $2); if ($2 == f) {print $1; exit}}' "${tmp_dir}/checksums.txt")"
+        if [ -z "$expected" ]; then
+          echo "Missing SHA-256 entry for ${archive}" >&2
+          exit 1
+        fi
+        actual="$(sha256sum "${tmp_dir}/${archive}" | awk '{print $1}')"
+        if [ "${expected,,}" != "${actual,,}" ]; then
+          echo "SHA-256 mismatch for ${archive}: expected=${expected} actual=${actual}" >&2
+          exit 1
+        fi
+        bin_dir="${RUNNER_TEMP}/gitleaks"
+        mkdir -p "$bin_dir"
+        tar -xzf "${tmp_dir}/${archive}" -C "$bin_dir" gitleaks
+        chmod 0755 "${bin_dir}/gitleaks"
+        echo "$bin_dir" >> "$GITHUB_PATH"
+        "${bin_dir}/gitleaks" version
+
+    - name: Install verified gitleaks (Windows)
+      if: runner.os == 'Windows'
+      shell: pwsh
+      env:
+        GITLEAKS_VERSION: ${{ inputs.version }}
+      run: |
+        $ErrorActionPreference = "Stop"
+        $ver = $env:GITLEAKS_VERSION.Trim().TrimStart('v')
+        if (-not $ver -or $ver -ieq "latest") {
+          throw "gitleaks version must be pinned (got: '$($env:GITLEAKS_VERSION)')"
+        }
+        $tmp = Join-Path $env:RUNNER_TEMP "gitleaks-install"
+        New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+        $archive = "gitleaks_${ver}_windows_x64.zip"
+        $base = "https://github.com/gitleaks/gitleaks/releases/download/v${ver}"
+        Invoke-WebRequest -Uri "$base/$archive" -OutFile (Join-Path $tmp $archive)
+        Invoke-WebRequest -Uri "$base/gitleaks_${ver}_checksums.txt" -OutFile (Join-Path $tmp "checksums.txt")
+        $line = Get-Content (Join-Path $tmp "checksums.txt") | Where-Object { $_ -match "\s+\*?$archive$" } | Select-Object -First 1
+        if (-not $line) { throw "Missing checksum for $archive" }
+        $expected = ($line -split '\s+')[0].ToLowerInvariant()
+        $actual = (Get-FileHash -Algorithm SHA256 -Path (Join-Path $tmp $archive)).Hash.ToLowerInvariant()
+        if ($expected -ne $actual) { throw "Checksum mismatch for $archive" }
+        Expand-Archive -Path (Join-Path $tmp $archive) -DestinationPath $tmp -Force
+        $dest = Join-Path $env:RUNNER_TEMP "gitleaks"
+        New-Item -ItemType Directory -Force -Path $dest | Out-Null
+        Copy-Item -Path (Join-Path $tmp "gitleaks.exe") -Destination (Join-Path $dest "gitleaks.exe") -Force
+        Add-Content -Path $env:GITHUB_PATH -Value $dest
+        & (Join-Path $dest "gitleaks.exe") version

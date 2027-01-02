@@ -20,37 +20,21 @@ import (
 )
 
 const (
+	testdataAtomName     = "verify-testdata"
+	testdataAtomTitle    = "Flutter FastWindow 测试数据生成器验收"
 	testdataBuildTimeout = 60 * time.Second
 	testdataRunTimeout   = 30 * time.Second
 )
 
-var testdataBaselineNotice = toolutil.BaselineNoticeSpec{
-	Name:          "verify-testdata",
-	Title:         "测试数据即代码生成器（强烈推荐日常开发与排障使用）",
-	BaselineScope: "已校验内置 eucli-testdata 造数引擎目录与通用确定性/增量/路径守卫/安全回收契约；当前注册表仍为模板参考样例（minimal/showcase/stress），尚未接入本仓真实业务主题",
-	Checklist: []string{
-		"日常开发与排障强烈推荐：执行 go -C .dev-tools run ./cmd/eucli-testdata list 查看预设，并通过 generate --out <外部目录> 一键造出干净隔离数据，用于新功能开发、UI 联调、性能压测与 Bug 复现（告别手搓临时脏数据）",
-		"注册本仓真实业务主题：在 .dev-tools/common/testdatagen 或本仓业务语言侧按「必备基底 + 业务域主题原子 + 场景预设」接入真实业务造数，优先复用仓内权威写盘契约而非手拼格式",
-		"沉淀冻结历史与故障样本：将旧版迁移样本、坏数据与历史高频回归场景固化为独立冻结原子，严禁随新版结构改写，也不得将大体积成品数据库提交进源码树",
-		"联动单测与实机验收：在单元测试、属性测试与端到端实机验证中直接复用固定种子造数入口，确保失败精确可复现且目标目录强制外部注入",
-	},
-	HowToFinalize: "按本仓真实业务补齐造数主题与验证断言并定型后，移除本模板基线提示（保留 verify-testdata 持续门禁）。",
-	HowToDrop:     "若本仓为纯无状态库/纯脚本且完全不涉及状态数据造数，可删除 .dev-tools/cmd/eucli-testdata、.dev-tools/cmd/verify-testdata 与 .dev-tools/common/testdatagen，并移出 eucli-run.json 与 README 索引。",
-}
-
 type testdataReport struct {
-	Name          string   `json:"name"`
-	Title         string   `json:"title"`
-	Mode          string   `json:"mode"`
-	Status        string   `json:"status"`
-	Passed        bool     `json:"passed"`
-	PresetCount   int      `json:"presetCount"`
-	TopicCount    int      `json:"topicCount"`
-	Error         string   `json:"error,omitempty"`
-	BaselineScope string   `json:"baselineScope,omitempty"`
-	Checklist     []string `json:"checklist,omitempty"`
-	HowToFinalize string   `json:"howToFinalize,omitempty"`
-	HowToDrop     string   `json:"howToDrop,omitempty"`
+	Name        string `json:"name"`
+	Title       string `json:"title"`
+	Mode        string `json:"mode"`
+	Status      string `json:"status"`
+	Passed      bool   `json:"passed"`
+	PresetCount int    `json:"presetCount"`
+	TopicCount  int    `json:"topicCount"`
+	Error       string `json:"error,omitempty"`
 }
 
 func main() {
@@ -65,16 +49,16 @@ func run(args []string, stdout, stderr io.Writer) int {
 		stderr = io.Discard
 	}
 
-	fs := flag.NewFlagSet("verify-testdata", flag.ContinueOnError)
+	fs := flag.NewFlagSet(testdataAtomName, flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	root := fs.String("root", ".", "目标仓库根目录")
-	staticOnly := fs.Bool("static", false, "仅执行只读造数目录核验并输出模板基线提示（供 verify-static 并行快检）")
+	staticOnly := fs.Bool("static", false, "仅执行只读造数目录核验（供 verify-static 并行快检）")
 	asJSON := fs.Bool("json", false, "以结构化 JSON 输出检查结果")
 	fs.Usage = func() {}
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
-			if _, werr := fmt.Fprintf(stdout, "用法: verify-testdata [--root <DIR>] [--static] [--json] [--help]\n\n核验 eucli-testdata 造数目录与黑盒确定性/增量/守卫/回收/零污染契约，并在通过后打印造数工具推荐使用与按仓定制提示。\n"); werr != nil {
+			if _, werr := fmt.Fprintf(stdout, "用法: verify-testdata [--root <DIR>] [--static] [--json] [--help]\n\n核验 eucli-testdata Flutter FastWindow 造数目录与黑盒确定性/增量/守卫/回收/零污染契约。\n"); werr != nil {
 				_, _ = fmt.Fprintf(stderr, "[verify-testdata] 写入帮助信息失败: %v\n", werr)
 				return 1
 			}
@@ -113,6 +97,11 @@ func validateCatalog(cat testdatagen.Catalog) error {
 	for _, t := range cat.Topics {
 		topicSet[t.Name] = true
 	}
+	for _, req := range testdatagen.RequiredFlutterFixtureTopics {
+		if !topicSet[req] {
+			return fmt.Errorf("造数注册表缺少必需的 Flutter FastWindow 状态主题 %q", req)
+		}
+	}
 	for _, p := range cat.Presets {
 		if len(p.Topics) == 0 {
 			return fmt.Errorf("造数预设 %q 未绑定任何主题原子", p.Name)
@@ -141,7 +130,7 @@ func runFull(absRoot string, cat testdatagen.Catalog, asJSON bool, stdout, stder
 	if err := runSandboxVerification(absRoot); err != nil {
 		return emitFailure("full", cat, err, asJSON, stdout, stderr)
 	}
-	summary := "[verify-testdata] PASS (determinism, append, guards, clean, zero-pollution)"
+	summary := "[verify-testdata] PASS (determinism, append, flutter-fixtures, guards, clean, zero-pollution)"
 	return emitPass("full", cat, summary, asJSON, stdout, stderr)
 }
 
@@ -166,6 +155,10 @@ func runSandboxVerification(absRoot string) error {
 		sess.MarkFailed()
 		return fmt.Errorf("determinism/append: %w", err)
 	}
+	if err := verifyFlutterFixturePresets(binPath, absRoot, sess); err != nil {
+		sess.MarkFailed()
+		return fmt.Errorf("flutter-fixtures: %w", err)
+	}
 	if err := verifyNegativeGuards(binPath, absRoot, sess); err != nil {
 		sess.MarkFailed()
 		return fmt.Errorf("negative-guards: %w", err)
@@ -179,31 +172,18 @@ func runSandboxVerification(absRoot string) error {
 
 func emitPass(mode string, cat testdatagen.Catalog, summary string, asJSON bool, stdout, stderr io.Writer) int {
 	if asJSON {
-		notice, err := toolutil.NewBaselineNoticeReport(testdataBaselineNotice)
-		if err != nil {
-			_, _ = fmt.Fprintf(stderr, "[verify-testdata] 模板基线说明配置非法: %v\n", err)
-			return 2
-		}
 		return writeJSONReport(testdataReport{
-			Name:          testdataBaselineNotice.Name,
-			Title:         testdataBaselineNotice.Title,
-			Mode:          mode,
-			Status:        notice.Status,
-			Passed:        true,
-			PresetCount:   len(cat.Presets),
-			TopicCount:    len(cat.Topics),
-			BaselineScope: notice.BaselineScope,
-			Checklist:     notice.Checklist,
-			HowToFinalize: notice.HowToFinalize,
-			HowToDrop:     notice.HowToDrop,
+			Name:        testdataAtomName,
+			Title:       testdataAtomTitle,
+			Mode:        mode,
+			Status:      "passed",
+			Passed:      true,
+			PresetCount: len(cat.Presets),
+			TopicCount:  len(cat.Topics),
 		}, 0, stdout, stderr)
 	}
 	if _, err := fmt.Fprintf(stdout, "%s\n", summary); err != nil {
 		_, _ = fmt.Fprintf(stderr, "[verify-testdata] 写入输出失败: %v\n", err)
-		return 1
-	}
-	if err := toolutil.PrintBaselineNotice(testdataBaselineNotice, stdout); err != nil {
-		_, _ = fmt.Fprintf(stderr, "[verify-testdata] 输出模板基线提示失败: %v\n", err)
 		return 1
 	}
 	return 0
@@ -212,8 +192,8 @@ func emitPass(mode string, cat testdatagen.Catalog, summary string, asJSON bool,
 func emitFailure(mode string, cat testdatagen.Catalog, cause error, asJSON bool, stdout, stderr io.Writer) int {
 	if asJSON {
 		return writeJSONReport(testdataReport{
-			Name:        testdataBaselineNotice.Name,
-			Title:       testdataBaselineNotice.Title,
+			Name:        testdataAtomName,
+			Title:       testdataAtomTitle,
 			Mode:        mode,
 			Status:      "failed",
 			Passed:      false,
@@ -309,6 +289,33 @@ func verifyDeterminismAndAppend(binPath, absRoot string, sess *localinst.Session
 	}
 	if out, err := runCLI(binPath, sess, "clean", "--out", right, "--repo-root", absRoot); err != nil {
 		return fmt.Errorf("clean right 失败 (%s): %w", out, err)
+	}
+	return nil
+}
+
+func verifyFlutterFixturePresets(binPath, absRoot string, sess *localinst.Session) error {
+	fixtureChecks := []struct {
+		preset   string
+		mustFile string
+	}{
+		{preset: "corrupt-shared-prefs", mustFile: "user-data/shared_preferences.json"},
+		{preset: "legacy-window-bounds", mustFile: "window-bounds.json"},
+		{preset: "override-launch-config", mustFile: "launch.local.json"},
+		{preset: "multi-instance-state", mustFile: "single-instance.json"},
+	}
+
+	for _, fc := range fixtureChecks {
+		outDir := filepath.Join(sess.DataDir, "fixture-"+fc.preset)
+		if out, err := runCLI(binPath, sess, "generate", "--out", outDir, "--repo-root", absRoot, "--preset", fc.preset); err != nil {
+			return fmt.Errorf("生成预设 %s 失败 (%s): %w", fc.preset, out, err)
+		}
+		expected := filepath.Join(outDir, filepath.FromSlash(fc.mustFile))
+		if !toolutil.PathFileExists(expected) {
+			return fmt.Errorf("预设 %s 未生成目标样本文件 %s", fc.preset, fc.mustFile)
+		}
+		if out, err := runCLI(binPath, sess, "clean", "--out", outDir, "--repo-root", absRoot); err != nil {
+			return fmt.Errorf("清理预设 %s 失败 (%s): %w", fc.preset, out, err)
+		}
 	}
 	return nil
 }

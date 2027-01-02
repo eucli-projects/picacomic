@@ -48,6 +48,7 @@ type discoveredConfigs struct {
 	cargoFiles     []string
 	tsconfigFiles  []string
 	pyprojectFiles []string
+	analysisFiles  []string
 }
 
 func isLintBaselineSkipDir(name string) bool {
@@ -80,6 +81,10 @@ func auditRepoLintBaseline(absRoot string) ([]CheckedConfig, []toolutil.Finding)
 	pyChecked, pyFindings := checkPythonLintConfigs(absRoot, disc.pyprojectFiles)
 	checked = append(checked, pyChecked...)
 	findings = append(findings, pyFindings...)
+
+	dartChecked, dartFindings := checkDartLintConfigs(absRoot, disc.analysisFiles)
+	checked = append(checked, dartChecked...)
+	findings = append(findings, dartFindings...)
 
 	sort.Slice(checked, func(i, j int) bool {
 		if checked[i].File != checked[j].File {
@@ -115,12 +120,15 @@ func discoverLintConfigs(absRoot string) discoveredConfigs {
 			disc.tsconfigFiles = append(disc.tsconfigFiles, relSlash)
 		case "pyproject.toml":
 			disc.pyprojectFiles = append(disc.pyprojectFiles, relSlash)
+		case "analysis_options.yaml":
+			disc.analysisFiles = append(disc.analysisFiles, relSlash)
 		}
 		return nil
 	})
 	sort.Strings(disc.cargoFiles)
 	sort.Strings(disc.tsconfigFiles)
 	sort.Strings(disc.pyprojectFiles)
+	sort.Strings(disc.analysisFiles)
 	return disc
 }
 

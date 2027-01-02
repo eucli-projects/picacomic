@@ -3,7 +3,11 @@
 *.log
 *.pyc
 *.swp
+*.swo
+*.suo
 .DS_Store
+Thumbs.db
+Desktop.ini
 .atom/
 .build/
 .buildlog/
@@ -12,16 +16,13 @@
 .swiftpm/
 migrate_working_dir/
 
-# IntelliJ related
+# IntelliJ & IDE
 *.iml
 *.ipr
 *.iws
 .idea/
-
-# The .vscode folder contains launch configuration and tasks you configure in
-# VS Code which you may wish to be included in version control, so this line
-# is commented out by default.
-#.vscode/
+.vscode/
+.vs/
 
 # Flutter/Dart/Pub related
 **/doc/api/
@@ -34,24 +35,36 @@ migrate_working_dir/
 .pub/
 .gradle-home/
 /build/
+windows/flutter/ephemeral/
+linux/flutter/ephemeral/
+macos/Flutter/ephemeral/
 
-# 平台接入构建产物与本机私有配置
-/dist-app/
-/.tmp/
-/launch/launch.local.json
-/dev/dev.local.json
+# FastWindow portable runtime & local configs
+user-data/
+webview2/
+window-bounds.json
+single-instance.json
+launch.local.json
+launch/launch.local.json
+dev.local.json
+dev/dev.local.json
+*.local.json
+dist-app/
+.tmp/
+.cache/
+.dev-workspace/
+.worktrees/
+release-raw-artifact/
+reused-raw-artifact/
 
-# Symbolication related
+# Symbolication & obfuscation
 app.*.symbols
-
-# Obfuscation related
 app.*.map.json
 
 # Android Studio will place build artifacts here
 /android/app/debug
 /android/app/profile
 /android/app/release
-.vscode/
 
 # Backend (private server)
 backend/storage/

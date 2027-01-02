@@ -13,6 +13,11 @@ on:
         type: boolean
         required: false
         default: false
+      rebuild:
+        description: '强制在 Windows 上重新构建与验收（跳过复用同提交 CI 已验证产物）'
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -22,9 +27,148 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  resolve-ci-artifact:
+    name: Resolve Verified CI Artifact
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      reused: ${{ steps.resolve.outputs.reused }}
+      source_run_id: ${{ steps.resolve.outputs.source_run_id }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Query & validate verified CI Windows artifact
+        id: resolve
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REBUILD: ${{ inputs.rebuild }}
+          HEAD_SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [ "$REBUILD" = "true" ]; then
+            echo "rebuild=true requested; skipping CI artifact reuse."
+            echo "reused=false" >> "$GITHUB_OUTPUT"
+            echo "source_run_id=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          expected_version="$(jq -er '.version' release.json)"
+          app_id="$(jq -er '.id' fw-app.json)"
+          expected_zip="${app_id}-${expected_version}-windows.zip"
+          echo "Looking for completed+success CI artifact 'picacomic-windows' on SHA ${HEAD_SHA} (expected ${expected_zip})..."
+
+          if ! runs_json="$(gh api "repos/${REPO}/actions/workflows/ci.yml/runs?head_sha=${HEAD_SHA}&status=completed&per_page=20" 2>&1)"; then
+            echo "Warning: unable to query CI workflow runs (${runs_json}); falling back to clean Windows build." >&2
+            echo "reused=false" >> "$GITHUB_OUTPUT"
+            echo "source_run_id=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          mapfile -t run_ids < <(
+            printf '%s' "$runs_json" | jq -r --arg sha "$HEAD_SHA" '
+              .workflow_runs
+              | map(select(.conclusion == "success" and .head_sha == $sha))
+              | sort_by(.run_number)
+              | reverse
+              | .[].id
+            '
+          )
+
+          work_dir="${RUNNER_TEMP}/ci-artifact-reuse"
+          rm -rf "$work_dir"
+          mkdir -p "$work_dir"
+
+          for run_id in "${run_ids[@]}"; do
+            [ -z "$run_id" ] && continue
+            if ! artifacts_json="$(gh api "repos/${REPO}/actions/runs/${run_id}/artifacts?per_page=100" 2>&1)"; then
+              echo "Warning: failed to list artifacts for run ${run_id}; trying next candidate." >&2
+              continue
+            fi
+            artifact_id="$(
+              printf '%s' "$artifacts_json" | jq -r '
+                .artifacts
+                | map(select(.name == "picacomic-windows" and (.expired | not)))
+                | sort_by(.created_at)
+                | reverse
+                | first
+                | .id // empty
+              '
+            )"
+            if [ -z "$artifact_id" ]; then
+              continue
+            fi
+
+            echo "Found non-expired artifact ${artifact_id} in CI run ${run_id}; downloading & verifying..."
+            bundle="${work_dir}/bundle-${artifact_id}.zip"
+            extract_dir="${work_dir}/extract-${artifact_id}"
+            mkdir -p "$extract_dir"
+            if ! gh api "repos/${REPO}/actions/artifacts/${artifact_id}/zip" > "$bundle"; then
+              echo "Warning: failed to download artifact ${artifact_id}; trying next candidate." >&2
+              continue
+            fi
+            if ! unzip -tq "$bundle" >/dev/null 2>&1; then
+              echo "Warning: downloaded artifact bundle ${artifact_id} failed integrity check." >&2
+              continue
+            fi
+            unzip -q "$bundle" -d "$extract_dir"
+
+            mapfile -t zips < <(find "$extract_dir" -type f -name '*.zip' | sort)
+            if [ "${#zips[@]}" -ne 1 ]; then
+              echo "Warning: expected exactly 1 .zip inside artifact ${artifact_id}, found ${#zips[@]}." >&2
+              continue
+            fi
+            candidate_zip="${zips[0]}"
+            candidate_name="$(basename "$candidate_zip")"
+            if [ "$candidate_name" != "$expected_zip" ]; then
+              echo "Warning: artifact zip name '${candidate_name}' does not match expected '${expected_zip}'." >&2
+              continue
+            fi
+            if ! unzip -tq "$candidate_zip" >/dev/null 2>&1; then
+              echo "Warning: inner zip '${candidate_name}' failed integrity check." >&2
+              continue
+            fi
+            manifest_ver="$(unzip -p "$candidate_zip" fw-app.json | jq -er '.version' 2>/dev/null || true)"
+            if [ "$manifest_ver" != "$expected_version" ]; then
+              echo "Warning: inner fw-app.json version '${manifest_ver}' != '${expected_version}'." >&2
+              continue
+            fi
+
+            out_dir="reused-raw-artifact"
+            rm -rf "$out_dir"
+            mkdir -p "$out_dir"
+            cp "$candidate_zip" "${out_dir}/${expected_zip}"
+            echo "Verified CI artifact from run ${run_id}: ${out_dir}/${expected_zip}"
+            echo "reused=true" >> "$GITHUB_OUTPUT"
+            echo "source_run_id=${run_id}" >> "$GITHUB_OUTPUT"
+            echo "artifact_path=${out_dir}/${expected_zip}" >> "$GITHUB_OUTPUT"
+            exit 0
+          done
+
+          echo "No reusable verified CI artifact found for SHA ${HEAD_SHA}; proceeding with clean Windows build."
+          echo "reused=false" >> "$GITHUB_OUTPUT"
+          echo "source_run_id=" >> "$GITHUB_OUTPUT"
+
+      - name: Upload reused raw Windows app ZIP artifact
+        if: steps.resolve.outputs.reused == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: fw-app-raw
+          path: ${{ steps.resolve.outputs.artifact_path }}
+          if-no-files-found: error
+          retention-days: 7
+
   build:
     name: Test, Build & Package Windows App
+    needs: resolve-ci-artifact
+    if: needs.resolve-ci-artifact.outputs.reused != 'true'
     runs-on: windows-latest
+    timeout-minutes: 25
 
     steps:
       - name: Checkout repository
@@ -41,6 +185,15 @@ jobs:
           cache: true
           cache-key: 'flutter-:os:-:channel:-:version:-:arch:-:hash:'
 
+      - name: Restore Pub cache fallback (restore-keys)
+        if: steps.flutter.outputs.PUB-CACHE-HIT != 'true'
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ steps.flutter.outputs.PUB-CACHE-PATH }}
+          key: ${{ steps.flutter.outputs.PUB-CACHE-KEY }}-${{ hashFiles('**/pubspec.lock') }}
+          restore-keys: |
+            ${{ steps.flutter.outputs.PUB-CACHE-KEY }}-
+
       - name: Setup Node.js
         uses: actions/setup-node@v7
         with:
@@ -53,12 +206,15 @@ jobs:
           go-version: '^1.24.0'
           cache: false
 
-      - name: Configure Go build cache
+      - name: Configure Go & golangci-lint caches
         shell: pwsh
         run: |
           $goCache = Join-Path $env:RUNNER_TEMP "go-build-cache"
           New-Item -ItemType Directory -Force -Path $goCache | Out-Null
           Add-Content -Path $env:GITHUB_ENV -Value "GOCACHE=$goCache"
+          $lintCache = Join-Path $env:USERPROFILE ".cache\golangci-lint"
+          New-Item -ItemType Directory -Force -Path $lintCache | Out-Null
+          Add-Content -Path $env:GITHUB_ENV -Value "GOLANGCI_LINT_CACHE=$lintCache"
 
       - name: Cache Go build cache
         uses: actions/cache@v5
@@ -74,9 +230,9 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          $vsVer = (& $vswhere -latest -products * -property installationVersion).Trim()
-          $installPath = (& $vswhere -latest -products * -property installationPath).Trim()
-          $msvcDir = Get-ChildItem (Join-Path $installPath "VC\Tools\MSVC") -Directory | Sort-Object Name -Descending | Select-Object -First 1 -ExpandProperty Name
+          $vsVer = (& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationVersion).Trim()
+          $installPath = (& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath).Trim()
+          $msvcDir = Get-ChildItem (Join-Path $installPath "VC\Tools\MSVC") -Directory | Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1 -ExpandProperty Name
           if (-not $vsVer -or -not $msvcDir) { throw "Failed to detect Visual Studio / MSVC toolchain version" }
           $fp = "vs$($vsVer.Split('.')[0])-msvc$msvcDir"
           Add-Content -Path $env:GITHUB_OUTPUT -Value "fingerprint=$fp"
@@ -92,67 +248,37 @@ jobs:
             .dart_tool/flutter_build
           key: ${{ runner.os }}-flutter-win-build-${{ steps.flutter.outputs.VERSION }}-${{ steps.msvc.outputs.fingerprint }}-${{ hashFiles('**/pubspec.lock', 'windows/CMakeLists.txt', 'windows/runner/CMakeLists.txt', 'windows/flutter/CMakeLists.txt', 'windows/flutter/generated_plugins.cmake') }}
 
-      - name: Install golangci-lint
+      - name: Install pinned golangci-lint
         uses: golangci/golangci-lint-action@v9
         with:
-          version: latest
+          version: v2.16.0
+          working-directory: .dev-tools
           install-only: true
 
       - name: Install verified gitleaks (Windows)
-        shell: pwsh
-        env:
-          GITLEAKS_VERSION: 8.30.1
-        run: |
-          $ErrorActionPreference = "Stop"
-          $tmp = Join-Path $env:RUNNER_TEMP "gitleaks-install"
-          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
-          $ver = $env:GITLEAKS_VERSION
-          $archive = "gitleaks_${ver}_windows_x64.zip"
-          $base = "https://github.com/gitleaks/gitleaks/releases/download/v${ver}"
-          Invoke-WebRequest -Uri "$base/$archive" -OutFile (Join-Path $tmp $archive)
-          Invoke-WebRequest -Uri "$base/gitleaks_${ver}_checksums.txt" -OutFile (Join-Path $tmp "checksums.txt")
-          $line = Get-Content (Join-Path $tmp "checksums.txt") | Where-Object { $_ -match "\s+\*?$archive$" } | Select-Object -First 1
-          if (-not $line) { throw "Missing checksum for $archive" }
-          $expected = ($line -split '\s+')[0].ToLowerInvariant()
-          $actual = (Get-FileHash -Algorithm SHA256 -Path (Join-Path $tmp $archive)).Hash.ToLowerInvariant()
-          if ($expected -ne $actual) { throw "Checksum mismatch for $archive" }
-          Expand-Archive -Path (Join-Path $tmp $archive) -DestinationPath $tmp -Force
-          $dest = Join-Path $env:RUNNER_TEMP "gitleaks"
-          New-Item -ItemType Directory -Force -Path $dest | Out-Null
-          Copy-Item -Path (Join-Path $tmp "gitleaks.exe") -Destination (Join-Path $dest "gitleaks.exe") -Force
-          Add-Content -Path $env:GITHUB_PATH -Value $dest
-          & (Join-Path $dest "gitleaks.exe") version
+        uses: ./.github/actions/install-gitleaks
+        with:
+          version: '8.30.1'
 
       - name: Install verified edm (Windows)
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $dest = Join-Path $env:RUNNER_TEMP "edm"
-          New-Item -ItemType Directory -Force -Path $dest | Out-Null
-          $base = "https://github.com/eucli-projects/eucli-doc-manager/releases/latest/download"
-          $exe = Join-Path $dest "edm.exe"
-          $sums = Join-Path $dest "SHA256SUMS.txt"
-          Invoke-WebRequest -Uri "$base/edm.exe" -OutFile $exe
-          Invoke-WebRequest -Uri "$base/SHA256SUMS.txt" -OutFile $sums
-          $match = (Get-Content $sums | Where-Object { $_ -match '\s+\*?edm\.exe$' } | Select-Object -First 1)
-          if (-not $match) { throw "Missing SHA-256 entry for edm.exe" }
-          $expected = ($match -split '\s+')[0].ToLowerInvariant()
-          $actual = (Get-FileHash -Algorithm SHA256 $exe).Hash.ToLowerInvariant()
-          if ($expected -ne $actual) { throw "SHA-256 mismatch for edm.exe: expected=$expected actual=$actual" }
-          Add-Content -Path $env:GITHUB_PATH -Value $dest
-          & $exe --version
+        uses: ./.github/actions/install-edm
+        with:
+          version: '0.4.0'
 
       - name: Fetch locked Flutter dependencies
         run: flutter pub get --enforce-lockfile
 
-      - name: Check version consistency
-        run: go -C .dev-tools run ./cmd/run-actions --root .. version-check
+      - name: Run pre-release static checks (verify-static)
+        run: go -C .dev-tools run ./cmd/run-actions --root .. verify-static
 
       - name: Run pre-release unit tests (verify-unit)
         run: go -C .dev-tools run ./cmd/run-actions --root .. verify-unit
 
       - name: Build & package raw Windows app ZIP
         run: go -C .dev-tools run ./cmd/run-actions --root .. package
+
+      - name: Real-instance isolation gate on fresh Windows build
+        run: go -C .dev-tools run ./cmd/run-actions --root .. atom-verify-app-isolation
 
       - name: Upload raw Windows app ZIP artifact
         uses: actions/upload-artifact@v7
@@ -162,9 +288,11 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # Note: GitHub Actions forbids `timeout-minutes` on reusable workflow caller jobs (`uses:`).
   publish:
     name: Pack Store ZIP, Verify & Publish
-    needs: build
+    needs: [resolve-ci-artifact, build]
+    if: always() && !failure() && !cancelled() && (needs.resolve-ci-artifact.outputs.reused == 'true' || needs.build.result == 'success')
     permissions:
       contents: write
     uses: eucli-projects/fast-window-release-workflows/.github/workflows/release-fw-app.yml@main

@@ -277,18 +277,12 @@ func TestNegativeProofEveryMetaRule(t *testing.T) {
 
 func TestAntiFalsePositiveRealWorldPatterns(t *testing.T) {
 	root := seedValidMiniRepo(t)
-	// 1. Prose mentioning //nolint inside a normal Go comment must NOT trigger LINT-06.
 	_ = os.WriteFile(filepath.Join(root, "pkg", "pub", "doc.go"), []byte("package pub\n// Rejects bare //nolint directives cleanly.\nfunc Doc() {}\n"), 0o644)
-	// 2. .gitleaks.toml description mentioning tests/ must NOT trigger SEC-05.
 	_ = os.WriteFile(filepath.Join(root, ".gitleaks.toml"), []byte("[extend]\nuseDefault = true\n\n[allowlist]\ndescription = \"Never allowlist tests/ or testdata/ dirs.\"\npaths = ['''\\.tmp/''']\n"), 0o644)
-	// 3. Inline backtick code spans & link titles in Markdown must NOT trigger DOC-02.
 	_ = os.WriteFile(filepath.Join(root, "docs", "README.md"), []byte("# Docs\nExample syntax: `[x](nonexistent.md)` and [Home](../README.md \"Root\").\n"), 0o644)
-	// 4. Files inside Rust target/ build dir must be ignored.
 	_ = os.MkdirAll(filepath.Join(root, "target", "release"), 0o755)
 	_ = os.WriteFile(filepath.Join(root, "target", "release", "cache.db"), []byte("ignored-build-output"), 0o644)
-	// 5. Standard root CHANGELOG.md must NOT trigger DOC-02/DOC-03.
 	_ = os.WriteFile(filepath.Join(root, "CHANGELOG.md"), []byte("# Changelog\n"), 0o644)
-	// 6. Generated ios/Flutter/flutter_export_environment.sh and _test.dart sample paths must NOT trigger HARD-01.
 	writeMiniFile(t, root, "ios/Flutter/flutter_export_environment.sh", "export FLUTTER_ROOT=\"E:\\dev\\flutter\"\n")
 	writeMiniFile(t, root, "test/sample_test.dart", "const p = r'C:\\Users\\fake\\AppData';\n")
 
@@ -312,5 +306,11 @@ func TestFlutterAndCppHygieneCoverage(t *testing.T) {
 		root := seedValidMiniRepo(t)
 		writeMiniFile(t, root, "scripts/flutter_export_environment.sh", "export FLUTTER_ROOT=\"E:\\dev\\flutter\"\n")
 		assertHitsRule(t, root, "HARD-01")
+	})
+	t.Run("lib/fast_window importing lib/pages hits ISO-04", func(t *testing.T) {
+		root := seedValidMiniRepo(t)
+		writeMiniFile(t, root, "lib/pages/home.dart", "class Home {}\n")
+		writeMiniFile(t, root, "lib/fast_window/bad_coupling.dart", "import '../pages/home.dart';\n")
+		assertHitsRule(t, root, "ISO-04")
 	})
 }

@@ -5,9 +5,17 @@ on:
   push:
     branches:
       - main
+    paths:
+      - '**/*.md'
+      - 'docs/**'
+      - '.github/workflows/doc-check.yml'
   pull_request:
     branches:
       - main
+    paths:
+      - '**/*.md'
+      - 'docs/**'
+      - '.github/workflows/doc-check.yml'
 
 permissions:
   contents: read
@@ -17,5 +25,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Note: GitHub Actions forbids `timeout-minutes` on reusable workflow caller jobs (`uses:`).
   doc-check:
     uses: eucli-projects/eucli-doc-manager/.github/workflows/reusable-doc-check.yml@main
+    with:
+      edm_version: '0.4.0'

@@ -5,7 +5,9 @@ import (
 	"archive/zip"
 	"bytes"
 	"compress/gzip"
+	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -14,18 +16,210 @@ import (
 	"time"
 )
 
-func TestVerifyReproBuildEndToEnd(t *testing.T) {
+func TestVerifyReproBuildExplicitGoMode(t *testing.T) {
 	var out, errBuf bytes.Buffer
 	if code := run([]string{"--help"}, &out, &errBuf); code != 0 {
 		t.Fatalf("expected --help exit 0, got %d", code)
 	}
 	out.Reset()
 	errBuf.Reset()
-	if code := run([]string{"--root", "../../.."}, &out, &errBuf); code != 0 {
-		t.Fatalf("verify-repro-build failed (code=%d):\nstdout=%s\nstderr=%s", code, out.String(), errBuf.String())
+	if code := run([]string{"--root", "../../..", "--module-dir", ".dev-tools", "--pkg", "./cmd/run-actions"}, &out, &errBuf); code != 0 {
+		t.Fatalf("explicit Go mode failed (code=%d):\nstdout=%s\nstderr=%s", code, out.String(), errBuf.String())
 	}
 	if !strings.Contains(out.String(), "PASS") {
 		t.Fatalf("expected PASS output, got: %q", out.String())
+	}
+}
+
+func TestVerifyReproBuildNeverBlindlyRecompilesRunActionsByDefault(t *testing.T) {
+	// Even when .dev-tools/cmd/run-actions exists in a non-Flutter repo, invoking without
+	// --build-cmd or explicit --module-dir/--pkg must fail fast instead of silently compiling it.
+	repo := t.TempDir()
+	mustWriteArtifact(t, filepath.Join(repo, ".dev-tools", "go.mod"), []byte("module dummy\n\ngo 1.24\n"))
+	mustWriteArtifact(t, filepath.Join(repo, ".dev-tools", "cmd", "run-actions", "main.go"), []byte("package main\nfunc main() {}\n"))
+
+	var out, errBuf bytes.Buffer
+	code := run([]string{"--root", repo}, &out, &errBuf)
+	if code != 2 {
+		t.Fatalf("expected exit 2 refusing blind run-actions default, got %d (stdout=%q stderr=%q)", code, out.String(), errBuf.String())
+	}
+	if !strings.Contains(errBuf.String(), "--build-cmd") || !strings.Contains(errBuf.String(), "--module-dir") {
+		t.Fatalf("expected actionable guidance in stderr, got: %s", errBuf.String())
+	}
+}
+
+func TestVerifyReproBuildFlutterDefaultPackageMode(t *testing.T) {
+	repoRoot, err := filepath.Abs("../../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	spec, err := loadFlutterPackageSpec(repoRoot)
+	if err != nil {
+		t.Fatalf("loadFlutterPackageSpec failed: %v", err)
+	}
+
+	type buildFileSpec struct {
+		From string `json:"from"`
+		To   string `json:"to"`
+	}
+	var buildCfg struct {
+		Profiles struct {
+			Release struct {
+				Files []buildFileSpec `json:"files"`
+			} `json:"release"`
+		} `json:"profiles"`
+	}
+	rawBuildCfg, err := os.ReadFile(filepath.Join(repoRoot, "fw-app.build.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(rawBuildCfg, &buildCfg); err != nil {
+		t.Fatal(err)
+	}
+
+	writeStubReleaseFiles := func(t *testing.T, tmpRepo, oldPrefix, newPrefix string) {
+		t.Helper()
+		for _, entry := range buildCfg.Profiles.Release.Files {
+			fromRel := filepath.ToSlash(filepath.Clean(entry.From))
+			if !strings.HasPrefix(fromRel, oldPrefix) {
+				continue
+			}
+			mapped := newPrefix + strings.TrimPrefix(fromRel, oldPrefix)
+			dst := filepath.Join(tmpRepo, filepath.FromSlash(mapped))
+			if filepath.ToSlash(filepath.Clean(entry.To)) == "data" {
+				mustWriteArtifact(t, filepath.Join(dst, "icudtl.dat"), []byte("stub-icudtl"))
+			} else {
+				mustWriteArtifact(t, dst, []byte("stub-"+filepath.Base(mapped)))
+			}
+		}
+	}
+
+	seedFlutterPackageRepo := func(t *testing.T, withReleaseOutputs bool) string {
+		t.Helper()
+		tmpRepo := t.TempDir()
+		for _, rel := range []string{
+			"fw-app.json",
+			"fw-app.build.json",
+			"release.json",
+			"pubspec.yaml",
+			"eucli-templates.json",
+			"LICENSE",
+			"lib/foundation/def.dart",
+		} {
+			src := filepath.Join(repoRoot, filepath.FromSlash(rel))
+			if _, statErr := os.Stat(src); statErr == nil {
+				copyFileForTest(t, src, filepath.Join(tmpRepo, filepath.FromSlash(rel)))
+			}
+		}
+		for _, entry := range buildCfg.Profiles.Release.Files {
+			fromRel := filepath.ToSlash(filepath.Clean(entry.From))
+			if strings.HasPrefix(fromRel, "build/") {
+				continue
+			}
+			src := filepath.Join(repoRoot, filepath.FromSlash(fromRel))
+			if _, statErr := os.Stat(src); statErr == nil {
+				copyFileForTest(t, src, filepath.Join(tmpRepo, filepath.FromSlash(fromRel)))
+			}
+		}
+		copyDirForTest(t, filepath.Join(repoRoot, "scripts"), filepath.Join(tmpRepo, "scripts"))
+
+		if withReleaseOutputs {
+			writeStubReleaseFiles(t, tmpRepo, "build/windows/x64/runner/Release/", "build/windows/x64/runner/Release/")
+		}
+		return tmpRepo
+	}
+
+	t.Run("passes with byte-identical deterministic ZIP when Release outputs exist", func(t *testing.T) {
+		tmpRepo := seedFlutterPackageRepo(t, true)
+		var out, errBuf bytes.Buffer
+		code := run([]string{"--root", tmpRepo}, &out, &errBuf)
+		if code != 0 {
+			t.Fatalf("expected PASS (exit 0) for Flutter deterministic package, got %d\nstdout=%s\nstderr=%s", code, out.String(), errBuf.String())
+		}
+		if !strings.Contains(out.String(), "PASS") || !strings.Contains(out.String(), ".zip") || !strings.Contains(out.String(), "sha256=") {
+			t.Fatalf("expected PASS summary with .zip and sha256, got: %q", out.String())
+		}
+	})
+
+	t.Run("fails loudly when Release outputs are missing without compiling run-actions", func(t *testing.T) {
+		tmpRepo := seedFlutterPackageRepo(t, false)
+		var out, errBuf bytes.Buffer
+		code := run([]string{"--root", tmpRepo}, &out, &errBuf)
+		if code != 1 {
+			t.Fatalf("expected exit 1 when Release build outputs are missing, got %d (stdout=%q stderr=%q)", code, out.String(), errBuf.String())
+		}
+		if !strings.Contains(errBuf.String(), spec.winExe) {
+			t.Fatalf("expected missing executable %q diagnostic in stderr, got: %s", spec.winExe, errBuf.String())
+		}
+	})
+
+	t.Run("resolves release executable from path from fw-app.build.json instead of hardcoding", func(t *testing.T) {
+		tmpRepo := seedFlutterPackageRepo(t, false)
+		buildCfgPath := filepath.Join(tmpRepo, "fw-app.build.json")
+		rawCfg, err := os.ReadFile(buildCfgPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		customCfg := strings.ReplaceAll(string(rawCfg), "build/windows/x64/runner/Release/", "custom-out/win-rel/")
+		if err := os.WriteFile(buildCfgPath, []byte(customCfg), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		writeStubReleaseFiles(t, tmpRepo, "build/windows/x64/runner/Release/", "custom-out/win-rel/")
+
+		var out, errBuf bytes.Buffer
+		code := run([]string{"--root", tmpRepo}, &out, &errBuf)
+		if code != 0 {
+			t.Fatalf("expected PASS using custom fw-app.build.json from path, got %d\nstdout=%s\nstderr=%s", code, out.String(), errBuf.String())
+		}
+		if !strings.Contains(out.String(), "PASS") || !strings.Contains(out.String(), ".zip") {
+			t.Fatalf("unexpected output: %q", out.String())
+		}
+	})
+}
+
+func copyFileForTest(t *testing.T, src, dst string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	in, err := os.Open(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = in.Close() }()
+	out, err := os.Create(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		t.Fatal(err)
+	}
+	if err := out.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func copyDirForTest(t *testing.T, srcDir, dstDir string) {
+	t.Helper()
+	err := filepath.Walk(srcDir, func(p string, info os.FileInfo, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		rel, err := filepath.Rel(srcDir, p)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(dstDir, rel)
+		if info.IsDir() {
+			return os.MkdirAll(target, 0o755)
+		}
+		copyFileForTest(t, p, target)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -242,10 +436,11 @@ func TestVerifyReproBuildGenericModePositive(t *testing.T) {
 	buildCmd := helperBuildCommand(t)
 
 	cases := []struct {
-		name      string
-		mode      string
-		output    string
-		outDirEnv string
+		name           string
+		mode           string
+		output         string
+		outDirEnv      string
+		zipEntriesOnly bool
 	}{
 		{
 			name:   "deterministic regular file",
@@ -259,9 +454,15 @@ func TestVerifyReproBuildGenericModePositive(t *testing.T) {
 			outDirEnv: "CUSTOM_BUILD_OUT",
 		},
 		{
-			name:   "deterministic zip archive",
+			name:   "deterministic zip archive byte-identical SHA-256",
 			mode:   "zip-det",
 			output: "dist/pkg.zip",
+		},
+		{
+			name:           "zip mtime drift allowed ONLY when --zip-entries-only is explicitly requested",
+			mode:           "zip-nondet-mtime",
+			output:         "dist/pkg.zip",
+			zipEntriesOnly: true,
 		},
 		{
 			name:   "deterministic tar.gz archive",
@@ -281,6 +482,9 @@ func TestVerifyReproBuildGenericModePositive(t *testing.T) {
 			args := []string{"--root", repoRoot, "--build-cmd", buildCmd, "--output", tc.output}
 			if tc.outDirEnv != "" {
 				args = append(args, "--out-dir-env", tc.outDirEnv)
+			}
+			if tc.zipEntriesOnly {
+				args = append(args, "--zip-entries-only")
 			}
 
 			var out, errBuf bytes.Buffer
@@ -302,6 +506,7 @@ func TestVerifyReproBuildGenericModeNegative(t *testing.T) {
 		name           string
 		mode           string
 		output         string
+		zipEntriesOnly bool
 		wantErrContain string
 	}{
 		{
@@ -317,7 +522,14 @@ func TestVerifyReproBuildGenericModeNegative(t *testing.T) {
 			wantErrContain: "sub/b.txt",
 		},
 		{
-			name:           "zip entry metadata mtime drift",
+			name:           "zip entry content drift still fails with --zip-entries-only",
+			mode:           "zip-nondet-content",
+			output:         "dist/pkg.zip",
+			zipEntriesOnly: true,
+			wantErrContain: "sub/b.txt",
+		},
+		{
+			name:           "zip entry metadata mtime drift fails by default",
 			mode:           "zip-nondet-mtime",
 			output:         "dist/pkg.zip",
 			wantErrContain: "sub/b.txt",
@@ -329,9 +541,10 @@ func TestVerifyReproBuildGenericModeNegative(t *testing.T) {
 			wantErrContain: "extra.txt",
 		},
 		{
-			name:           "zip entry order drift",
+			name:           "zip entry order drift still fails with --zip-entries-only",
 			mode:           "zip-nondet-order",
 			output:         "dist/pkg.zip",
+			zipEntriesOnly: true,
 			wantErrContain: "order",
 		},
 		{
@@ -369,6 +582,9 @@ func TestVerifyReproBuildGenericModeNegative(t *testing.T) {
 			t.Setenv("EUCLI_REPRO_TEST_OUT_VAR", "")
 
 			args := []string{"--root", repoRoot, "--build-cmd", buildCmd, "--output", tc.output}
+			if tc.zipEntriesOnly {
+				args = append(args, "--zip-entries-only")
+			}
 			var out, errBuf bytes.Buffer
 			code := run(args, &out, &errBuf)
 			if code == 0 {
@@ -391,6 +607,9 @@ func TestVerifyReproBuildGenericModeUsageValidation(t *testing.T) {
 		{"output without build-cmd", []string{"--root", repoRoot, "--output", "dist/a.bin"}},
 		{"output escapes dir", []string{"--root", repoRoot, "--build-cmd", "echo ok", "--output", "../escape.bin"}},
 		{"invalid out-dir-env", []string{"--root", repoRoot, "--build-cmd", "echo ok", "--output", "a.bin", "--out-dir-env", "123BAD"}},
+		{"zip-entries-only on non-zip output", []string{"--root", repoRoot, "--build-cmd", "echo ok", "--output", "dist/a.bin", "--zip-entries-only"}},
+		{"module-dir without pkg", []string{"--root", repoRoot, "--module-dir", ".dev-tools"}},
+		{"pkg without module-dir", []string{"--root", repoRoot, "--pkg", "./cmd/run-actions"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

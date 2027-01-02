@@ -18,6 +18,10 @@ import (
 	"picacomic-devtools/common/toolutil"
 )
 
+type compareOptions struct {
+	zipEntriesOnly bool
+}
+
 type archiveEntry struct {
 	Name        string
 	Kind        string
@@ -35,16 +39,20 @@ type archiveSnapshot struct {
 }
 
 type artifactComparison struct {
-	SHA256A       string
-	SHA256B       string
-	SizeA         int64
-	SizeB         int64
-	ArchiveFormat string
-	EntryCount    int
-	ArchiveDiffs  []string
+	SHA256A        string
+	SHA256B        string
+	SizeA          int64
+	SizeB          int64
+	ArchiveFormat  string
+	EntryCount     int
+	ZipEntriesOnly bool
+	ArchiveDiffs   []string
 }
 
 func (c artifactComparison) Matches() bool {
+	if c.ZipEntriesOnly {
+		return c.ArchiveFormat == "zip" && len(c.ArchiveDiffs) == 0
+	}
 	return c.SHA256A == c.SHA256B && len(c.ArchiveDiffs) == 0
 }
 
@@ -82,6 +90,10 @@ func verifyRegularArtifact(artifactPath string) (os.FileInfo, error) {
 }
 
 func compareArtifacts(pathA, pathB string) (artifactComparison, error) {
+	return compareArtifactsWithOptions(pathA, pathB, compareOptions{})
+}
+
+func compareArtifactsWithOptions(pathA, pathB string, opts compareOptions) (artifactComparison, error) {
 	infoA, err := verifyRegularArtifact(pathA)
 	if err != nil {
 		return artifactComparison{}, fmt.Errorf("首次构建产物无效: %w", err)
@@ -101,13 +113,17 @@ func compareArtifacts(pathA, pathB string) (artifactComparison, error) {
 	}
 
 	res := artifactComparison{
-		SHA256A:       shaA,
-		SHA256B:       shaB,
-		SizeA:         infoA.Size(),
-		SizeB:         infoB.Size(),
-		ArchiveFormat: detectArchiveFormat(pathA),
+		SHA256A:        shaA,
+		SHA256B:        shaB,
+		SizeA:          infoA.Size(),
+		SizeB:          infoB.Size(),
+		ArchiveFormat:  detectArchiveFormat(pathA),
+		ZipEntriesOnly: opts.zipEntriesOnly,
 	}
 
+	if opts.zipEntriesOnly && res.ArchiveFormat != "zip" {
+		return artifactComparison{}, fmt.Errorf("--zip-entries-only 仅支持 .zip 归档产物: %q", pathA)
+	}
 	if res.ArchiveFormat == "" {
 		return res, nil
 	}
@@ -118,7 +134,7 @@ func compareArtifacts(pathA, pathB string) (artifactComparison, error) {
 	}
 	res.EntryCount = len(snapA.Entries)
 
-	if shaA == shaB {
+	if !opts.zipEntriesOnly && shaA == shaB {
 		return res, nil
 	}
 
@@ -126,7 +142,11 @@ func compareArtifacts(pathA, pathB string) (artifactComparison, error) {
 	if err != nil {
 		return artifactComparison{}, fmt.Errorf("解析二次构建归档失败: %w", err)
 	}
-	res.ArchiveDiffs = diffArchiveSnapshots(snapA, snapB)
+	if opts.zipEntriesOnly {
+		res.ArchiveDiffs = diffZipEntriesOnly(snapA, snapB)
+	} else {
+		res.ArchiveDiffs = diffArchiveSnapshots(snapA, snapB)
+	}
 	return res, nil
 }
 
@@ -253,6 +273,48 @@ func normalizeArchiveEntryName(raw string) string {
 		return clean + "/"
 	}
 	return clean
+}
+
+func diffZipEntriesOnly(a, b archiveSnapshot) []string {
+	var diffs []string
+	mapA := indexArchiveEntries(a.Entries)
+	mapB := indexArchiveEntries(b.Entries)
+	names := unionSortedKeys(mapA, mapB)
+
+	for _, name := range names {
+		ea, okA := mapA[name]
+		eb, okB := mapB[name]
+		if !okA {
+			diffs = append(diffs, fmt.Sprintf("entry %q: only in build-b (size=%d sha256=%s)", name, eb.Size, eb.ContentHash))
+			continue
+		}
+		if !okB {
+			diffs = append(diffs, fmt.Sprintf("entry %q: only in build-a (size=%d sha256=%s)", name, ea.Size, ea.ContentHash))
+			continue
+		}
+		if ea.Kind != eb.Kind {
+			diffs = append(diffs, fmt.Sprintf("entry %q: kind differs (%s != %s)", name, ea.Kind, eb.Kind))
+		}
+		if ea.ContentHash != eb.ContentHash || ea.Size != eb.Size {
+			diffs = append(diffs, fmt.Sprintf(
+				"entry %q: content differs (size %d vs %d, sha256 %s vs %s)",
+				name, ea.Size, eb.Size, ea.ContentHash, eb.ContentHash,
+			))
+		}
+	}
+
+	if len(diffs) == 0 && len(a.Entries) == len(b.Entries) {
+		for i := range a.Entries {
+			if a.Entries[i].Name != b.Entries[i].Name {
+				diffs = append(diffs, fmt.Sprintf(
+					"entry order differs at index %d: build-a=%q != build-b=%q",
+					i, a.Entries[i].Name, b.Entries[i].Name,
+				))
+				break
+			}
+		}
+	}
+	return diffs
 }
 
 func diffArchiveSnapshots(a, b archiveSnapshot) []string {

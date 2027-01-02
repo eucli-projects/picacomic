@@ -8,7 +8,6 @@ import (
 	"testing"
 
 	"picacomic-devtools/common/testdatagen"
-	"picacomic-devtools/common/toolutil"
 )
 
 func TestVerifyTestdataFlagsAndHelp(t *testing.T) {
@@ -37,29 +36,23 @@ func TestVerifyTestdataFlagsAndHelp(t *testing.T) {
 	}
 }
 
-func TestVerifyTestdataStaticNoticeHuman(t *testing.T) {
+func TestVerifyTestdataStaticFinalizedHumanAndJSON(t *testing.T) {
 	var out, errBuf bytes.Buffer
 	code := run([]string{"--root", "../../..", "--static"}, &out, &errBuf)
 	if code != 0 {
 		t.Fatalf("expected --static exit 0, got %d; stdout=%q stderr=%q", code, out.String(), errBuf.String())
 	}
 	got := out.String()
-	for _, want := range []string{
-		"[verify-testdata] PASS",
-		"模板基线提示",
-		"eucli-testdata",
-		"定型摘牌",
-		"裁剪丢弃",
-	} {
-		if !strings.Contains(got, want) {
-			t.Fatalf("expected %q in --static human output, got:\n%s", want, got)
-		}
+	if !strings.Contains(got, "[verify-testdata] PASS") {
+		t.Fatalf("expected PASS banner, got:\n%s", got)
 	}
-}
+	if strings.Contains(got, "模板基线提示") {
+		t.Fatalf("finalized verify-testdata must not print uncustomized template baseline notice:\n%s", got)
+	}
 
-func TestVerifyTestdataStaticNoticeJSON(t *testing.T) {
-	var out, errBuf bytes.Buffer
-	code := run([]string{"--root", "../../..", "--static", "--json"}, &out, &errBuf)
+	out.Reset()
+	errBuf.Reset()
+	code = run([]string{"--root", "../../..", "--static", "--json"}, &out, &errBuf)
 	if code != 0 {
 		t.Fatalf("expected --static --json exit 0, got %d; stdout=%q stderr=%q", code, out.String(), errBuf.String())
 	}
@@ -68,21 +61,15 @@ func TestVerifyTestdataStaticNoticeJSON(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
 		t.Fatalf("invalid JSON output: %v\nraw=%s", err, out.String())
 	}
-	if rep.Name != "verify-testdata" || !rep.Passed || rep.Status != toolutil.BaselineNoticeStatusTemplate {
+	if rep.Name != "verify-testdata" || !rep.Passed || rep.Status != "passed" || rep.Mode != "static" {
 		t.Fatalf("unexpected static JSON report header: %+v", rep)
 	}
-	if rep.Mode != "static" {
-		t.Fatalf("expected mode=static, got %q", rep.Mode)
-	}
-	if rep.PresetCount < 1 || rep.TopicCount < 1 {
-		t.Fatalf("expected non-empty catalog counts, got presets=%d topics=%d", rep.PresetCount, rep.TopicCount)
-	}
-	if rep.BaselineScope == "" || len(rep.Checklist) < 3 || rep.HowToFinalize == "" || rep.HowToDrop == "" {
-		t.Fatalf("incomplete template-baseline fields in JSON report: %+v", rep)
+	if rep.PresetCount < 4 || rep.TopicCount < 4 {
+		t.Fatalf("expected Flutter FastWindow fixtures in catalog, got presets=%d topics=%d", rep.PresetCount, rep.TopicCount)
 	}
 }
 
-func TestVerifyTestdataStaticCatalogValidationFailsOnEmptyCatalog(t *testing.T) {
+func TestVerifyTestdataStaticCatalogValidation(t *testing.T) {
 	if err := validateCatalog(testdatagen.Catalog{}); err == nil {
 		t.Fatalf("expected empty catalog to fail validation")
 	}
@@ -98,6 +85,13 @@ func TestVerifyTestdataStaticCatalogValidationFailsOnEmptyCatalog(t *testing.T) 
 	if err := validateCatalog(onlyPresets); err == nil {
 		t.Fatalf("expected catalog without topics to fail validation")
 	}
+	missingFlutterFixtures := testdatagen.Catalog{
+		Topics:  []testdatagen.TopicInfo{{Name: "minimal", Description: "d"}},
+		Presets: []testdatagen.Preset{{Name: "minimal", Topics: []string{"minimal"}}},
+	}
+	if err := validateCatalog(missingFlutterFixtures); err == nil {
+		t.Fatalf("expected catalog missing Flutter FastWindow fixture topics to fail validation")
+	}
 }
 
 func TestVerifyTestdataEndToEnd(t *testing.T) {
@@ -106,15 +100,11 @@ func TestVerifyTestdataEndToEnd(t *testing.T) {
 		t.Fatalf("verify-testdata failed (code=%d):\nstdout=%s\nstderr=%s", code, out.String(), errBuf.String())
 	}
 	got := out.String()
-	for _, want := range []string{
-		"[verify-testdata] PASS",
-		"determinism",
-		"模板基线提示",
-		"eucli-testdata",
-	} {
-		if !strings.Contains(got, want) {
-			t.Fatalf("expected %q in end-to-end output, got:\n%s", want, got)
-		}
+	if !strings.Contains(got, "[verify-testdata] PASS") || !strings.Contains(got, "determinism") {
+		t.Fatalf("expected PASS summary with determinism, got:\n%s", got)
+	}
+	if strings.Contains(got, "模板基线提示") {
+		t.Fatalf("finalized verify-testdata must not print template baseline notice:\n%s", got)
 	}
 }
 
@@ -127,10 +117,10 @@ func TestVerifyTestdataEndToEndJSON(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
 		t.Fatalf("invalid end-to-end JSON output: %v\nraw=%s", err, out.String())
 	}
-	if !rep.Passed || rep.Status != toolutil.BaselineNoticeStatusTemplate || rep.Mode != "full" {
+	if !rep.Passed || rep.Status != "passed" || rep.Mode != "full" {
 		t.Fatalf("unexpected end-to-end JSON report: %+v", rep)
 	}
-	if rep.PresetCount < 1 || rep.TopicCount < 1 || len(rep.Checklist) < 3 {
+	if rep.PresetCount < 4 || rep.TopicCount < 4 {
 		t.Fatalf("incomplete end-to-end JSON report: %+v", rep)
 	}
 }

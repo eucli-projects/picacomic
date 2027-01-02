@@ -2,8 +2,10 @@ package main
 
 import (
 	"encoding/json"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"picacomic-devtools/common/toolutil"
@@ -57,6 +59,9 @@ func checkCIWorkflows(absRoot string) []toolutil.Finding {
 		txt := strings.ReplaceAll(string(raw), "\r\n", "\n")
 		findings = append(findings, checkWorkflowConcurrencyGroup(rel, txt)...)
 		findings = append(findings, checkWorkflowDuplicateBranchTrigger(rel, txt)...)
+		findings = append(findings, checkWorkflowJobTimeouts(rel, txt)...)
+		findings = append(findings, checkWorkflowPinnedGolangciLint(rel, txt)...)
+		findings = append(findings, checkWorkflowPinnedEdm(rel, txt)...)
 		if e.Name() == "doc-check.yml" || strings.HasPrefix(e.Name(), "release") {
 			continue
 		}
@@ -70,6 +75,38 @@ func checkCIWorkflows(absRoot string) []toolutil.Finding {
 			})
 		}
 	}
+	findings = append(findings, checkCompositeActionsToolPins(absRoot)...)
+	return findings
+}
+
+func checkCompositeActionsToolPins(absRoot string) []toolutil.Finding {
+	actionsDir := filepath.Join(absRoot, ".github", "actions")
+	if info, err := os.Stat(actionsDir); err != nil || !info.IsDir() {
+		return nil
+	}
+	var findings []toolutil.Finding
+	_ = filepath.WalkDir(actionsDir, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil || d.IsDir() {
+			return walkErr
+		}
+		lower := strings.ToLower(d.Name())
+		if !strings.HasSuffix(lower, ".yml") && !strings.HasSuffix(lower, ".yaml") {
+			return nil
+		}
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		rel, rerr := filepath.Rel(absRoot, p)
+		if rerr != nil {
+			return rerr
+		}
+		relSlash := filepath.ToSlash(rel)
+		txt := strings.ReplaceAll(string(raw), "\r\n", "\n")
+		findings = append(findings, checkWorkflowPinnedGolangciLint(relSlash, txt)...)
+		findings = append(findings, checkWorkflowPinnedEdm(relSlash, txt)...)
+		return nil
+	})
 	return findings
 }
 
@@ -473,6 +510,302 @@ func checkActionManifest(absRoot string) []toolutil.Finding {
 			Message: "verify-all 未经 ci-route 默认路由至云端 CI",
 			FixHint: "将 verify-all 指向 ci-route 并通过 verify-all-local 提供离线本地兜底",
 		})
+	}
+	return findings
+}
+
+type jobTimeoutInfo struct {
+	name         string
+	line         int
+	hasRunsOn    bool
+	hasUses      bool
+	hasTimeout   bool
+	validTimeout bool
+	inSteps      bool
+	stepsIndent  int
+}
+
+type jobTimeoutParser struct {
+	rel       string
+	findings  []toolutil.Finding
+	inJobs    bool
+	jobIndent int
+	cur       *jobTimeoutInfo
+}
+
+func (p *jobTimeoutParser) flush() {
+	if p.cur == nil {
+		return
+	}
+	if p.cur.hasRunsOn && !p.cur.hasUses && (!p.cur.hasTimeout || !p.cur.validTimeout) {
+		p.findings = append(p.findings, toolutil.Finding{
+			RuleID:  "CI-03",
+			File:    p.rel,
+			Line:    p.cur.line,
+			Message: "作业 " + p.cur.name + " 缺少有效的正整数 timeout-minutes 超时上限",
+			FixHint: "为每个运行器作业显式设置合理的 timeout-minutes（如 10 / 15 / 25）防止挂起耗尽配额",
+		})
+	}
+	p.cur = nil
+}
+
+func (p *jobTimeoutParser) feed(line string, lineNo int) {
+	clean := toolutil.StripYAMLComment(line)
+	if clean == "" {
+		return
+	}
+	indent := len(line) - len(strings.TrimLeft(line, " "))
+	if indent == 0 {
+		p.handleTopLevel(clean)
+		return
+	}
+	if !p.inJobs {
+		return
+	}
+	if p.jobIndent < 0 {
+		p.jobIndent = indent
+	}
+	if indent == p.jobIndent {
+		p.flush()
+		if k, _, ok := strings.Cut(clean, ":"); ok {
+			p.cur = &jobTimeoutInfo{name: unquoteYAML(k), line: lineNo, stepsIndent: -1}
+		}
+		return
+	}
+	if p.cur == nil || indent < p.jobIndent {
+		return
+	}
+	if p.inActiveStepsBlock(clean, indent) {
+		return
+	}
+	applyJobTimeoutField(p.cur, clean, indent)
+}
+
+func (p *jobTimeoutParser) handleTopLevel(clean string) {
+	if clean == "jobs:" {
+		p.inJobs = true
+		p.jobIndent = -1
+		return
+	}
+	if p.inJobs {
+		p.flush()
+		p.inJobs = false
+	}
+}
+
+func (p *jobTimeoutParser) inActiveStepsBlock(clean string, indent int) bool {
+	if !p.cur.inSteps {
+		return false
+	}
+	if indent > p.cur.stepsIndent || (indent == p.cur.stepsIndent && strings.HasPrefix(clean, "-")) {
+		return true
+	}
+	p.cur.inSteps = false
+	p.cur.stepsIndent = -1
+	return false
+}
+
+func checkWorkflowJobTimeouts(rel, txt string) []toolutil.Finding {
+	parser := jobTimeoutParser{rel: rel, jobIndent: -1}
+	for idx, line := range strings.Split(txt, "\n") {
+		parser.feed(line, idx+1)
+	}
+	parser.flush()
+	return parser.findings
+}
+
+func applyJobTimeoutField(cur *jobTimeoutInfo, clean string, indent int) {
+	k, v, ok := strings.Cut(clean, ":")
+	if !ok {
+		return
+	}
+	switch strings.TrimSpace(k) {
+	case "steps":
+		cur.inSteps = true
+		cur.stepsIndent = indent
+	case "runs-on":
+		cur.hasRunsOn = true
+	case "uses":
+		cur.hasUses = true
+	case "timeout-minutes":
+		cur.hasTimeout = true
+		val := unquoteYAML(v)
+		if strings.Contains(val, "${{") {
+			cur.validTimeout = true
+			return
+		}
+		n, err := strconv.Atoi(val)
+		cur.validTimeout = err == nil && n > 0
+	}
+}
+
+type golangciStepInfo struct {
+	line        int
+	stepIndent  int
+	inWith      bool
+	withIndent  int
+	version     string
+	versionLine int
+	versionFile string
+}
+
+func checkWorkflowPinnedGolangciLint(rel, txt string) []toolutil.Finding {
+	var findings []toolutil.Finding
+	var cur *golangciStepInfo
+
+	flush := func() {
+		if cur == nil {
+			return
+		}
+		if strings.EqualFold(cur.version, "latest") {
+			findings = append(findings, toolutil.Finding{
+				RuleID:  "CI-04",
+				File:    rel,
+				Line:    cur.versionLine,
+				Message: "golangci-lint-action 禁止使用浮动 version: latest，会导致构建不可复现与突发性误报",
+				FixHint: "将 version 固定为明确版本（例如 version: v2.16.0）并配合 working-directory: .dev-tools",
+			})
+		} else if cur.version == "" && cur.versionFile == "" {
+			findings = append(findings, toolutil.Finding{
+				RuleID:  "CI-04",
+				File:    rel,
+				Line:    cur.line,
+				Message: "golangci-lint-action 未声明固定 version 或 version-file，会退化为非确定性版本",
+				FixHint: "显式声明固定版本号（例如 version: v2.16.0）或 version-file",
+			})
+		}
+		cur = nil
+	}
+
+	for idx, line := range strings.Split(txt, "\n") {
+		clean := toolutil.StripYAMLComment(line)
+		if clean == "" {
+			continue
+		}
+		indent := len(line) - len(strings.TrimLeft(line, " "))
+		isStepStart := strings.HasPrefix(clean, "- ")
+		if cur != nil && (indent < cur.stepIndent || (isStepStart && indent <= cur.stepIndent)) {
+			flush()
+		}
+		if cur == nil {
+			if isGolangciUsesLine(clean) {
+				cur = &golangciStepInfo{line: idx + 1, stepIndent: indent, withIndent: -1}
+			}
+			continue
+		}
+		feedGolangciStepLine(cur, clean, indent, idx+1)
+	}
+	flush()
+	return findings
+}
+
+func isGolangciUsesLine(clean string) bool {
+	body := strings.TrimSpace(strings.TrimPrefix(clean, "- "))
+	k, v, ok := strings.Cut(body, ":")
+	if !ok || strings.TrimSpace(k) != "uses" {
+		return false
+	}
+	return strings.Contains(unquoteYAML(v), "golangci/golangci-lint-action")
+}
+
+func feedGolangciStepLine(cur *golangciStepInfo, clean string, indent, lineNo int) {
+	if cur.inWith && indent <= cur.withIndent {
+		cur.inWith = false
+	}
+	if clean == "with:" {
+		cur.inWith = true
+		cur.withIndent = indent
+		return
+	}
+	if !cur.inWith {
+		return
+	}
+	k, v, ok := strings.Cut(clean, ":")
+	if !ok {
+		return
+	}
+	switch strings.TrimSpace(k) {
+	case "version":
+		cur.version = unquoteYAML(v)
+		cur.versionLine = lineNo
+	case "version-file":
+		cur.versionFile = unquoteYAML(v)
+	}
+}
+
+func checkWorkflowPinnedEdm(rel, txt string) []toolutil.Finding {
+	var findings []toolutil.Finding
+	lines := strings.Split(txt, "\n")
+
+	for idx, line := range lines {
+		clean := toolutil.StripYAMLComment(line)
+		if clean == "" {
+			continue
+		}
+		lowerClean := strings.ToLower(clean)
+		if strings.Contains(lowerClean, "/releases/latest/download") &&
+			(strings.Contains(lowerClean, "eucli-doc-manager") || strings.Contains(lowerClean, "edm")) {
+			findings = append(findings, toolutil.Finding{
+				RuleID:  "CI-05",
+				File:    rel,
+				Line:    idx + 1,
+				Message: "edm 下载地址禁止使用浮动路径 /releases/latest/download",
+				FixHint: "将下载地址固定到明确发布 tag（例如 /releases/download/eucli-doc-manager-v0.4.0）",
+			})
+		}
+		if k, v, ok := strings.Cut(clean, ":"); ok && strings.TrimSpace(k) == "edm_version" && strings.EqualFold(unquoteYAML(v), "latest") {
+			findings = append(findings, toolutil.Finding{
+				RuleID:  "CI-05",
+				File:    rel,
+				Line:    idx + 1,
+				Message: "reusable-doc-check 的 edm_version 禁止设为 latest",
+				FixHint: "将 with.edm_version 固定为明确版本（例如 '0.4.0'）",
+			})
+		}
+	}
+
+	findings = append(findings, checkReusableDocCheckEdmPin(rel, lines)...)
+	return findings
+}
+
+func checkReusableDocCheckEdmPin(rel string, lines []string) []toolutil.Finding {
+	var findings []toolutil.Finding
+	for idx, line := range lines {
+		clean := toolutil.StripYAMLComment(line)
+		if !strings.Contains(clean, "eucli-projects/eucli-doc-manager/.github/workflows/reusable-doc-check.yml") {
+			continue
+		}
+		usesIndent := len(line) - len(strings.TrimLeft(line, " "))
+		hasPinned := false
+		sawExplicitLatest := false
+		for j := idx + 1; j < len(lines); j++ {
+			nextClean := toolutil.StripYAMLComment(lines[j])
+			if nextClean == "" {
+				continue
+			}
+			nextIndent := len(lines[j]) - len(strings.TrimLeft(lines[j], " "))
+			if nextIndent < usesIndent {
+				break
+			}
+			if k, v, ok := strings.Cut(nextClean, ":"); ok && strings.TrimSpace(k) == "edm_version" {
+				val := unquoteYAML(v)
+				if strings.EqualFold(val, "latest") {
+					sawExplicitLatest = true
+				} else if val != "" {
+					hasPinned = true
+				}
+				break
+			}
+		}
+		if !hasPinned && !sawExplicitLatest {
+			findings = append(findings, toolutil.Finding{
+				RuleID:  "CI-05",
+				File:    rel,
+				Line:    idx + 1,
+				Message: "调用 eucli-doc-manager reusable-doc-check.yml 时未固定 with.edm_version（默认会拉取 latest）",
+				FixHint: "在作业下补充 with: { edm_version: '0.4.0' } 固定 edm 版本",
+			})
+		}
 	}
 	return findings
 }

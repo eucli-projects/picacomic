@@ -27,6 +27,7 @@ const (
 	defaultWorkflowName = "ci.yml"
 	defaultPollInterval = 30
 	minPollInterval     = 10
+	defaultStatusLimit  = 5
 	initialQueueWait    = 3 * time.Second
 	dispatchPollStep    = 5 * time.Second
 	dispatchTimeout     = 45 * time.Second
@@ -141,12 +142,18 @@ func normalizeOptions(opts Options) Options {
 	if strings.TrimSpace(opts.Workflow) == "" {
 		opts.Workflow = defaultWorkflowName
 	}
-	if opts.IntervalSec <= 0 {
-		opts.IntervalSec = defaultPollInterval
-	} else if opts.IntervalSec < minPollInterval {
-		opts.IntervalSec = minPollInterval
-	}
+	opts.IntervalSec = normalizePollInterval(opts.IntervalSec)
 	return opts
+}
+
+func normalizePollInterval(intervalSec int) int {
+	if intervalSec <= 0 {
+		return defaultPollInterval
+	}
+	if intervalSec < minPollInterval {
+		return minPollInterval
+	}
+	return intervalSec
 }
 
 // Run executes the full cloud routing lifecycle and returns an exit code (0/1/2).
@@ -156,7 +163,7 @@ func (r *Router) Run(ctx context.Context, rawOpts Options) int {
 		_, _ = fmt.Fprintf(r.Stderr, "[ci-route] 检测到当前已处于云端 CI 环境，禁止递归路由；请直接调用 %s\n", opts.LocalAction)
 		return ExitBlocked
 	}
-	branch, sha, code := r.preflightGit(ctx, opts)
+	branch, sha, repoSlug, code := r.preflightGit(ctx, opts)
 	if code != ExitOK {
 		return code
 	}
@@ -165,7 +172,7 @@ func (r *Router) Run(ctx context.Context, rawOpts Options) int {
 		return ExitBlocked
 	}
 
-	runs, err := r.listMatchingRuns(ctx, opts.Workflow, branch, sha)
+	runs, err := r.listMatchingRuns(ctx, repoSlug, opts.Workflow, branch, sha)
 	if err != nil {
 		_, _ = fmt.Fprintf(r.Stderr, "[ci-route] 查询云端 CI 记录失败: %v\n", err)
 		return ExitFailed
@@ -176,7 +183,7 @@ func (r *Router) Run(ctx context.Context, rawOpts Options) int {
 			_, _ = fmt.Fprintf(r.Stderr, "[ci-route] 等待取消: %v\n", werr)
 			return ExitFailed
 		}
-		runs, err = r.listMatchingRuns(ctx, opts.Workflow, branch, sha)
+		runs, err = r.listMatchingRuns(ctx, repoSlug, opts.Workflow, branch, sha)
 		if err != nil {
 			_, _ = fmt.Fprintf(r.Stderr, "[ci-route] 复查云端 CI 记录失败: %v\n", err)
 			return ExitFailed
@@ -184,9 +191,56 @@ func (r *Router) Run(ctx context.Context, rawOpts Options) int {
 	}
 
 	if !opts.ForceRerun && len(runs) > 0 {
-		return r.handleExistingRun(ctx, runs[0], opts)
+		return r.handleExistingRun(ctx, repoSlug, runs[0], opts)
 	}
-	return r.dispatchAndWatch(ctx, opts, branch, sha, runs)
+	return r.dispatchAndWatch(ctx, repoSlug, opts, branch, sha, runs)
+}
+
+// RunStatus lists recent workflow runs for the repository resolved from `origin`.
+func (r *Router) RunStatus(ctx context.Context, limit int) int {
+	if limit <= 0 {
+		limit = defaultStatusLimit
+	}
+	repoSlug, code := r.resolveOriginAndGH(ctx)
+	if code != ExitOK {
+		return code
+	}
+	exitCode, err := r.Runner.Stream(ctx, r.Root, r.Stdout, r.Stderr,
+		"gh", "run", "list", "-R", repoSlug, "--limit", strconv.Itoa(limit))
+	if err != nil {
+		_, _ = fmt.Fprintf(r.Stderr, "[ci-route] 查询云端 CI 状态失败: %v\n", err)
+		return ExitFailed
+	}
+	return exitCode
+}
+
+// RunWatch watches an active workflow run on the repository resolved from `origin`.
+func (r *Router) RunWatch(ctx context.Context, intervalSec int) int {
+	interval := normalizePollInterval(intervalSec)
+	repoSlug, code := r.resolveOriginAndGH(ctx)
+	if code != ExitOK {
+		return code
+	}
+	exitCode, err := r.Runner.Stream(ctx, r.Root, r.Stdout, r.Stderr,
+		"gh", "run", "watch", "-R", repoSlug, "--interval", strconv.Itoa(interval), "--exit-status")
+	if err != nil {
+		_, _ = fmt.Fprintf(r.Stderr, "[ci-route] 盯盘云端 CI 失败: %v\n", err)
+		return ExitFailed
+	}
+	return exitCode
+}
+
+func (r *Router) resolveOriginAndGH(ctx context.Context) (string, int) {
+	repoSlug, err := r.resolveOriginRepoSlug(ctx)
+	if err != nil {
+		_, _ = fmt.Fprintf(r.Stderr, "[ci-route] 无法解析 origin GitHub 仓库标识: %v\n", err)
+		return "", ExitBlocked
+	}
+	if _, err := r.Runner.LookPath("gh"); err != nil {
+		_, _ = fmt.Fprintf(r.Stderr, "[ci-route] 未找到 gh CLI，无法访问 GitHub Actions\n")
+		return "", ExitBlocked
+	}
+	return repoSlug, ExitOK
 }
 
 func (r *Router) isInsideCI() bool {
@@ -194,47 +248,64 @@ func (r *Router) isInsideCI() bool {
 		strings.EqualFold(strings.TrimSpace(r.Getenv("CI")), "true")
 }
 
-func (r *Router) preflightGit(ctx context.Context, opts Options) (string, string, int) {
+func (r *Router) preflightGit(ctx context.Context, opts Options) (string, string, string, int) {
 	statusRes, err := r.Runner.Capture(ctx, r.Root, "git", "--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=all")
 	if err != nil || statusRes.ExitCode != 0 {
 		_, _ = fmt.Fprintf(r.Stderr, "[ci-route] 无法检查 git 工作区状态（离线请改用 %s）\n", opts.LocalAction)
-		return "", "", ExitBlocked
+		return "", "", "", ExitBlocked
 	}
 	if strings.TrimSpace(statusRes.Stdout) != "" {
 		_, _ = fmt.Fprintf(r.Stderr, "[ci-route] 工作区存在未提交改动，拒绝自动提交或推送；请先提交推送，或离线运行 %s\n", opts.LocalAction)
-		return "", "", ExitBlocked
+		return "", "", "", ExitBlocked
 	}
 
 	branchRes, err := r.Runner.Capture(ctx, r.Root, "git", "symbolic-ref", "--short", "-q", "HEAD")
 	if err != nil || branchRes.ExitCode != 0 || strings.TrimSpace(branchRes.Stdout) == "" {
 		_, _ = fmt.Fprintf(r.Stderr, "[ci-route] 当前处于游离 HEAD 状态，无法路由云端分支；请切回具名分支或运行 %s\n", opts.LocalAction)
-		return "", "", ExitBlocked
+		return "", "", "", ExitBlocked
 	}
 	branch := strings.TrimSpace(branchRes.Stdout)
 
 	headRes, err := r.Runner.Capture(ctx, r.Root, "git", "rev-parse", "HEAD")
 	if err != nil || headRes.ExitCode != 0 {
 		_, _ = fmt.Fprintf(r.Stderr, "[ci-route] 无法读取本地 HEAD SHA\n")
-		return "", "", ExitBlocked
+		return "", "", "", ExitBlocked
 	}
 	localSHA := strings.TrimSpace(headRes.Stdout)
+
+	repoSlug, slugErr := r.resolveOriginRepoSlug(ctx)
+	if slugErr != nil {
+		_, _ = fmt.Fprintf(r.Stderr, "[ci-route] 无法解析 origin GitHub 仓库标识: %v（离线请运行 %s）\n", slugErr, opts.LocalAction)
+		return "", "", "", ExitBlocked
+	}
 
 	remoteRef := "refs/heads/" + branch
 	lsRes, err := r.Runner.Capture(ctx, r.Root, "git", "ls-remote", "--heads", "origin", remoteRef)
 	if err != nil || lsRes.ExitCode != 0 {
 		_, _ = fmt.Fprintf(r.Stderr, "[ci-route] 无法访问远端 origin（离线请运行 %s）\n", opts.LocalAction)
-		return "", "", ExitBlocked
+		return "", "", "", ExitBlocked
 	}
 	remoteSHA := parseLsRemoteSHA(lsRes.Stdout, remoteRef)
 	if remoteSHA == "" {
 		_, _ = fmt.Fprintf(r.Stderr, "[ci-route] 分支 %q 尚未推送至 origin，请先运行: git push -u origin %s（或离线运行 %s）\n", branch, branch, opts.LocalAction)
-		return "", "", ExitBlocked
+		return "", "", "", ExitBlocked
 	}
 	if remoteSHA != localSHA {
 		_, _ = fmt.Fprintf(r.Stderr, "[ci-route] 本地提交与 origin/%s 不一致，请先运行: git push origin %s（或离线运行 %s）\n", branch, branch, opts.LocalAction)
-		return "", "", ExitBlocked
+		return "", "", "", ExitBlocked
 	}
-	return branch, localSHA, ExitOK
+	return branch, localSHA, repoSlug, ExitOK
+}
+
+func (r *Router) resolveOriginRepoSlug(ctx context.Context) (string, error) {
+	urlRes, err := r.Runner.Capture(ctx, r.Root, "git", "remote", "get-url", "origin")
+	if err != nil {
+		return "", fmt.Errorf("读取 git origin 远端 URL 失败: %w", err)
+	}
+	if urlRes.ExitCode != 0 {
+		return "", fmt.Errorf("git remote get-url origin 退出码 %d: %s", urlRes.ExitCode, strings.TrimSpace(urlRes.Stderr))
+	}
+	return ParseGitHubRepoSlug(urlRes.Stdout)
 }
 
 func parseLsRemoteSHA(output, expectedRef string) string {
@@ -247,8 +318,9 @@ func parseLsRemoteSHA(output, expectedRef string) string {
 	return ""
 }
 
-func (r *Router) listMatchingRuns(ctx context.Context, workflow, branch, sha string) ([]WorkflowRun, error) {
+func (r *Router) listMatchingRuns(ctx context.Context, repoSlug, workflow, branch, sha string) ([]WorkflowRun, error) {
 	res, err := r.Runner.Capture(ctx, r.Root, "gh", "run", "list",
+		"-R", repoSlug,
 		"--workflow", workflow,
 		"--branch", branch,
 		"--limit", "10",
@@ -275,24 +347,26 @@ func (r *Router) listMatchingRuns(ctx context.Context, workflow, branch, sha str
 	return matched, nil
 }
 
-func (r *Router) handleExistingRun(ctx context.Context, run WorkflowRun, opts Options) int {
+func (r *Router) handleExistingRun(ctx context.Context, repoSlug string, run WorkflowRun, opts Options) int {
 	if strings.EqualFold(run.Status, "completed") {
-		_, _ = r.Runner.Stream(ctx, r.Root, r.Stdout, r.Stderr, "gh", "run", "view", strconv.FormatInt(run.DatabaseID, 10))
+		_, _ = r.Runner.Stream(ctx, r.Root, r.Stdout, r.Stderr,
+			"gh", "run", "view", "-R", repoSlug, strconv.FormatInt(run.DatabaseID, 10))
 		if strings.EqualFold(run.Conclusion, "success") {
 			return ExitOK
 		}
-		r.printFailedLogTail(ctx, run.DatabaseID)
+		r.printFailedLogTail(ctx, repoSlug, run.DatabaseID)
 		return ExitFailed
 	}
-	return r.watchRun(ctx, run.DatabaseID, opts.IntervalSec)
+	return r.watchRun(ctx, repoSlug, run.DatabaseID, opts.IntervalSec)
 }
 
-func (r *Router) dispatchAndWatch(ctx context.Context, opts Options, branch, sha string, existing []WorkflowRun) int {
+func (r *Router) dispatchAndWatch(ctx context.Context, repoSlug string, opts Options, branch, sha string, existing []WorkflowRun) int {
 	excludeIDs := make(map[int64]bool, len(existing))
 	for _, item := range existing {
 		excludeIDs[item.DatabaseID] = true
 	}
-	dispRes, err := r.Runner.Capture(ctx, r.Root, "gh", "workflow", "run", opts.Workflow, "--ref", branch)
+	dispRes, err := r.Runner.Capture(ctx, r.Root, "gh", "workflow", "run", opts.Workflow,
+		"-R", repoSlug, "--ref", branch)
 	if err != nil || dispRes.ExitCode != 0 {
 		_, _ = fmt.Fprintf(r.Stderr, "[ci-route] 触发云端工作流 %q 失败: %s\n", opts.Workflow, strings.TrimSpace(dispRes.Stderr))
 		return ExitFailed
@@ -300,11 +374,11 @@ func (r *Router) dispatchAndWatch(ctx context.Context, opts Options, branch, sha
 
 	deadline := r.Now().Add(dispatchTimeout)
 	for {
-		runs, lerr := r.listMatchingRuns(ctx, opts.Workflow, branch, sha)
+		runs, lerr := r.listMatchingRuns(ctx, repoSlug, opts.Workflow, branch, sha)
 		if lerr == nil {
 			for _, candidate := range runs {
 				if !excludeIDs[candidate.DatabaseID] {
-					return r.watchRun(ctx, candidate.DatabaseID, opts.IntervalSec)
+					return r.watchRun(ctx, repoSlug, candidate.DatabaseID, opts.IntervalSec)
 				}
 			}
 		}
@@ -319,19 +393,20 @@ func (r *Router) dispatchAndWatch(ctx context.Context, opts Options, branch, sha
 	}
 }
 
-func (r *Router) watchRun(ctx context.Context, runID int64, intervalSec int) int {
+func (r *Router) watchRun(ctx context.Context, repoSlug string, runID int64, intervalSec int) int {
 	idStr := strconv.FormatInt(runID, 10)
 	code, err := r.Runner.Stream(ctx, r.Root, r.Stdout, r.Stderr,
-		"gh", "run", "watch", idStr, "--interval", strconv.Itoa(intervalSec), "--exit-status")
+		"gh", "run", "watch", idStr, "-R", repoSlug, "--interval", strconv.Itoa(intervalSec), "--exit-status")
 	if err == nil && code == 0 {
 		return ExitOK
 	}
-	r.printFailedLogTail(ctx, runID)
+	r.printFailedLogTail(ctx, repoSlug, runID)
 	return ExitFailed
 }
 
-func (r *Router) printFailedLogTail(ctx context.Context, runID int64) {
-	res, err := r.Runner.Capture(ctx, r.Root, "gh", "run", "view", strconv.FormatInt(runID, 10), "--log-failed")
+func (r *Router) printFailedLogTail(ctx context.Context, repoSlug string, runID int64) {
+	res, err := r.Runner.Capture(ctx, r.Root, "gh", "run", "view", strconv.FormatInt(runID, 10),
+		"-R", repoSlug, "--log-failed")
 	if err != nil {
 		return
 	}
