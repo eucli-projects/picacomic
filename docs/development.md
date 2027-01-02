@@ -2,7 +2,7 @@
 
 # 开发、构建、验证与发布
 
-本仓库基于 Flutter 桌面端（Windows）与自托管 Dart 服务端（`backend/`），开发治理底座对齐 `eucli-repo-base@0.1.0` 与 `eucli-test-base@0.10.1`。
+本仓库基于 Flutter 桌面端（Windows）与自托管 Dart 服务端（`backend/`），开发治理底座版本以根目录 `eucli-templates.json` 为单一事实源。
 
 ## 扁平便携布局与 `user-data/` 隔离
 
@@ -26,7 +26,8 @@ Windows 打包产物采用 FastWindow 扁平自包含便携包布局，应用本
 | `verify-fast` | 本机快速闭环（`verify-static` → `verify-unit`） |
 | `package` | 编译 Windows Release、校验构建产物覆盖、装配扁平便携目录并生成商店基础包 ZIP |
 | `verify-instances-local` | 本机实机验收：底座隔离/造数/可复现/基准 + 真实 `pica_comic.exe` 沙箱隔离与控制协议自检 + 定制占位提示 |
-| `verify-all` | 默认经 `ci-route` 路由至云端 CI 执行全量验收（`verify-all-local` 为本机兜底） |
+| `verify-all` | 默认经 `ci-route` 路由至云端 CI 执行全量验收并在结束后自动归档当次日志（`verify-all-local` 为本机兜底） |
+| `ci-logs-sync` | 增量拉取最近 100 次云端测试与发版完整日志、步骤耗时与汇总索引（开发空间落外层 `runtime/ci-logs/`，单仓落 `.ci-logs/`） |
 | `version-check` | 校验 `release.json`、`pubspec.yaml`、`lib/foundation/def.dart` 三处版本号一致 |
 
 ## 云端 CI、三层缓存互通与三层自包含发布
