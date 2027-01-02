@@ -246,6 +246,7 @@ jobs:
             windows/flutter/ephemeral/*
             !windows/flutter/ephemeral/.plugin_symlinks
             .dart_tool/flutter_build
+            build/native_assets
           key: ${{ runner.os }}-flutter-win-build-${{ steps.flutter.outputs.VERSION }}-${{ steps.msvc.outputs.fingerprint }}-${{ hashFiles('**/pubspec.lock', 'windows/CMakeLists.txt', 'windows/runner/CMakeLists.txt', 'windows/flutter/CMakeLists.txt', 'windows/flutter/generated_plugins.cmake') }}
 
       - name: Install pinned golangci-lint

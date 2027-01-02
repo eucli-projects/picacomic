@@ -101,6 +101,7 @@ endif()
 # outputs stay deterministic regardless of whether `flutter test` ran beforehand.
 set(NATIVE_ASSETS_DIR "${PROJECT_BUILD_DIR}native_assets/windows/")
 install(DIRECTORY "${NATIVE_ASSETS_DIR}"
+   OPTIONAL
    DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
    COMPONENT Runtime
    PATTERN "native_assets.json" EXCLUDE)
