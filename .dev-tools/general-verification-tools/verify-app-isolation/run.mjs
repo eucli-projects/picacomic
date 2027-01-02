@@ -504,6 +504,7 @@ async function verifyDualInstancesAndForwarding(sourceAppDir, workDir, activePid
   ]) {
     assert.ok((await fs.stat(path.join(isoDir, 'user-data'))).isDirectory(), `${label} 缺少 user-data/`)
     assert.ok((await fs.stat(path.join(isoDir, 'single-instance.json'))).isFile(), `${label} 缺少 single-instance.json`)
+    assert.equal(await pathExists(path.join(isoDir, 'webview2')), false, `${label} WebView2 须统一收口于 user-data/webview2，不得残留旧同级 webview2/`)
     assert.equal(await pathExists(path.join(copyDir, 'user-data')), false, `${label} 不得污染本体同级 user-data/`)
     assert.equal(await pathExists(path.join(copyDir, 'webview2')), false, `${label} 不得污染本体同级 webview2/`)
   }

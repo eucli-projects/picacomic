@@ -17,7 +17,7 @@
     },
     "atom-static-lint": "go -C .dev-tools run ./cmd/verify-static-lint --root ..",
     "atom-flutter-analyze": "dart analyze --fatal-infos lib/fast_window test/fast_window",
-    "atom-flutter-analyze-entry": "dart analyze lib/main.dart lib/pages/auth_page.dart lib/foundation/def.dart",
+    "atom-flutter-analyze-entry": "dart analyze lib/main.dart lib/pages/auth_page.dart lib/foundation/def.dart lib/pages/webview.dart lib/network/update.dart",
     "atom-flutter-format": "dart format --output=none --set-exit-if-changed lib/fast_window test/fast_window",
     "atom-version-check": "node scripts/bump-app-version.mjs --check",
     "atom-secret-scan": "go -C .dev-tools run ./cmd/verify-secret-scan --root .. --mode all",

@@ -52,7 +52,7 @@ void main() {
       'resolveWindowsWebView2UserDataDir resolves strictly inside user-data/webview2 (never sibling webview2/) and fails fast when uninitialized',
       () {
         expect(
-          () => resolveWindowsWebView2UserDataDir(),
+          resolveWindowsWebView2UserDataDir,
           throwsA(isA<StateError>()),
         );
         expect(
@@ -99,7 +99,7 @@ void main() {
               attempts++;
               throw StateError('WebView2 runtime missing');
             },
-            managerFactory: (env) => _FakeCookieManager(env),
+            managerFactory: _FakeCookieManager.new,
           ),
           throwsStateError,
         );

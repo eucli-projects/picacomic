@@ -37,3 +37,11 @@ test('loadDevConfig reads strictly from target appDir and defaults to empty when
   )
   assert.deepEqual(loadDevConfig(tmp), { packageStageDir: 'my-stage', packageOutDir: 'my-out' })
 })
+
+test('dev/dev.example.json parses cleanly through parseDevConfig', async () => {
+  const examplePath = path.resolve(import.meta.dirname, '..', '..', 'dev', 'dev.example.json')
+  const raw = await fs.readFile(examplePath, 'utf8')
+  const parsed = parseDevConfig(raw, 'dev/dev.example.json')
+  assert.ok(parsed.packageStageDir.length > 0, 'dev.example.json must define packageStageDir')
+  assert.ok(parsed.packageOutDir.length > 0, 'dev.example.json must define packageOutDir')
+})

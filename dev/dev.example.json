@@ -1,4 +1,7 @@
 {
-  "packageStageDir": "dist-app/v5-windows",
-  "packageOutDir": ".tmp/dist-v5-apps"
+  "$comment": "示例配置：复制为 dev/dev.local.json 后按需覆写本地装配与打包输出目录。",
+  "outputs": {
+    "packageStageDir": "dist-app/v5-windows",
+    "packageOutDir": ".tmp/dist-v5-apps"
+  }
 }
