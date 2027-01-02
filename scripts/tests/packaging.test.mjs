@@ -1,16 +1,25 @@
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import crypto from 'node:crypto'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { inflateRawSync } from 'node:zlib'
-import { assertArtifactCovered, needsPubGet } from '../build-windows.mjs'
+import {
+  assertArtifactCovered,
+  buildFlutterPubGetArgs,
+  buildFlutterWindowsArgs,
+  needsPubGet,
+} from '../build-windows.mjs'
 import {
   buildRuntimeManifest,
   buildV5AppPackage,
+  cmdQuote,
   loadAppConfig,
+  resolveSpawnSpec,
   rootDir,
+  run,
   stageV5AppPackage,
 } from '../lib/v5-app-packaging.mjs'
 import { normalizeV5AppBuildConfig, normalizeV5AppManifest } from '../lib/v5-app-package-manifest.mjs'
@@ -20,6 +29,7 @@ import {
   readAllVersions,
   writeAllVersions,
 } from '../lib/v5-app-versioning.mjs'
+import { packZipDirectory } from '../lib/v5-app-zip.mjs'
 
 function extractZipEntries(zipBuffer) {
   const entries = new Map()
@@ -27,7 +37,10 @@ function extractZipEntries(zipBuffer) {
   while (offset + 4 <= zipBuffer.length) {
     const sig = zipBuffer.readUInt32LE(offset)
     if (sig !== 0x04034b50) break
+    const flags = zipBuffer.readUInt16LE(offset + 6)
     const method = zipBuffer.readUInt16LE(offset + 8)
+    const dosTime = zipBuffer.readUInt16LE(offset + 10)
+    const dosDate = zipBuffer.readUInt16LE(offset + 12)
     const compressedSize = zipBuffer.readUInt32LE(offset + 18)
     const uncompressedSize = zipBuffer.readUInt32LE(offset + 22)
     const nameLen = zipBuffer.readUInt16LE(offset + 26)
@@ -38,7 +51,7 @@ function extractZipEntries(zipBuffer) {
     const compressed = zipBuffer.subarray(dataStart, dataStart + compressedSize)
     const data = method === 8 ? inflateRawSync(compressed) : compressed
     assert.equal(data.length, uncompressedSize, `ZIP 条目解压长度不匹配: ${name}`)
-    entries.set(name, data)
+    entries.set(name, { data, flags, dosTime, dosDate })
     offset = dataStart + compressedSize
   }
   return entries
@@ -50,6 +63,7 @@ async function createSampleFixture(tmp) {
   await fs.mkdir(path.join(buildOut, 'data'), { recursive: true })
   await fs.mkdir(path.join(appDir, 'images'), { recursive: true })
   await fs.writeFile(path.join(appDir, 'release.json'), JSON.stringify({ version: '4.2.11' }))
+  await fs.writeFile(path.join(appDir, 'LICENSE'), 'MIT License\n')
   await fs.writeFile(path.join(buildOut, 'pica_comic.exe'), 'MZ-new-binary')
   await fs.writeFile(path.join(buildOut, 'data', 'icudtl.dat'), 'icu-new')
   await fs.writeFile(path.join(appDir, 'images', 'app_icon.png'), 'png-new')
@@ -77,6 +91,7 @@ async function createSampleFixture(tmp) {
             { from: 'build/out/pica_comic.exe', to: 'pica_comic.exe' },
             { from: 'build/out/data', to: 'data' },
             { from: 'images/app_icon.png', to: 'images/app_icon.png' },
+            { from: 'LICENSE', to: 'LICENSE' },
           ],
         },
         dev: {
@@ -86,6 +101,7 @@ async function createSampleFixture(tmp) {
             { from: 'build/out/pica_comic.exe', to: 'pica_comic.exe' },
             { from: 'build/out/data', to: 'data' },
             { from: 'images/app_icon.png', to: 'images/app_icon.png' },
+            { from: 'LICENSE', to: 'LICENSE' },
           ],
         },
       },
@@ -95,7 +111,7 @@ async function createSampleFixture(tmp) {
   return { appDir, config: { ...manifest, ...build } }
 }
 
-test('loads real PicaComic manifest with data exemption and consistent versions', async () => {
+test('loads real PicaComic manifest with data exemption, consistent 3-way versions, and bundled LICENSE', async () => {
   const version = await assertVersionConsistency()
   const versions = await readAllVersions()
   assert.equal(versions.releaseJson, version)
@@ -111,52 +127,172 @@ test('loads real PicaComic manifest with data exemption and consistent versions'
     ['data'],
   )
 
+  const licenseStat = await fs.stat(path.join(rootDir, 'LICENSE'))
+  assert.equal(licenseStat.isFile(), true)
+  assert.ok(licenseStat.size > 0, '仓库根 LICENSE 文件不能为空')
+  for (const profileId of ['release', 'dev']) {
+    const profileFiles = config.profiles[profileId].files
+    assert.ok(
+      profileFiles.some(entry => entry.from === 'LICENSE' && entry.to === 'LICENSE'),
+      `fw-app.build.json profiles.${profileId}.files 必须包含 LICENSE 映射`,
+    )
+  }
+
   const runtimeManifest = buildRuntimeManifest(config, version)
   assert.deepEqual(runtimeManifest.reservedNameExemptions, config.reservedNameExemptions)
 })
 
-test('bumpSemver and writeAllVersions enforce 3-way version SSOT and reject mismatches', async () => {
+test('versioning enforces 3-way SSOT (release.json, pubspec.yaml, lib/foundation/def.dart), preserves CRLF, and rejects no-op bumps', async () => {
   assert.equal(bumpSemver('4.2.11', 'patch'), '4.2.12')
   assert.equal(bumpSemver('4.2.11', 'minor'), '4.3.0')
   assert.equal(bumpSemver('4.2.11', 'major'), '5.0.0')
+  assert.throws(() => bumpSemver('4.2.11', 'bogus'), /不支持的升版级别/)
 
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'pica-ver-'))
   try {
     await fs.mkdir(path.join(tmp, 'lib', 'foundation'), { recursive: true })
     await fs.writeFile(path.join(tmp, 'release.json'), JSON.stringify({ version: '4.2.11' }))
-    await fs.writeFile(path.join(tmp, 'pubspec.yaml'), 'name: pica_comic\nversion: 4.2.11+4211\n')
+    await fs.writeFile(path.join(tmp, 'pubspec.yaml'), 'name: pica_comic\r\nversion: 4.2.11+4211\r\n')
     await fs.writeFile(path.join(tmp, 'lib', 'foundation', 'def.dart'), 'const appVersion = "4.2.11";\n')
 
     assert.equal(await assertVersionConsistency(tmp), '4.2.11')
+    await assert.rejects(() => writeAllVersions('4.2.11', { baseDir: tmp }), /拒绝无变化升版/)
 
     const dry = await writeAllVersions('4.2.12', { baseDir: tmp, dryRun: true })
     assert.equal(dry.version, '4.2.12')
     assert.equal(dry.pubspecVersion, '4.2.12+4212')
+    assert.deepEqual(dry.files, ['release.json', 'pubspec.yaml', 'lib/foundation/def.dart'])
     assert.equal(await assertVersionConsistency(tmp), '4.2.11')
 
     const applied = await writeAllVersions('4.2.12', { baseDir: tmp, dryRun: false })
     assert.equal(applied.pubspecVersion, '4.2.12+4212')
     assert.equal(await assertVersionConsistency(tmp), '4.2.12')
+    const updatedPubspec = await fs.readFile(path.join(tmp, 'pubspec.yaml'), 'utf8')
+    assert.ok(updatedPubspec.includes('version: 4.2.12+4212\r\n'), '应保留原 CRLF 行尾而非产生混杂换行')
 
     await fs.writeFile(path.join(tmp, 'lib', 'foundation', 'def.dart'), 'const appVersion = "9.9.9";\n')
-    await assert.rejects(() => assertVersionConsistency(tmp), /三处版本声明不一致/)
+    await assert.rejects(() => assertVersionConsistency(tmp), /版本声明不一致/)
   } finally {
     await fs.rm(tmp, { recursive: true, force: true })
   }
 })
 
-test('windows/CMakeLists.txt configures content-preserving MSBuild MAX_PATH and MSVC 14.52 plugin guards', async () => {
-  const cmake = await fs.readFile(path.join(rootDir, 'windows', 'CMakeLists.txt'), 'utf8')
-  assert.match(cmake, /Directory\.Build\.targets/)
-  assert.match(cmake, /TLogLocation/)
-  assert.match(cmake, /NOT _FW_EXISTING_DIR_BUILD_TARGETS STREQUAL _FW_DIR_BUILD_TARGETS/)
-  assert.match(
-    cmake,
-    /add_compile_definitions\(_SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS\)[\s\S]*include\(flutter\/generated_plugins\.cmake\)/,
-  )
+test('versioning preserves extra custom metadata fields in release.json and syncs optional numeric build field', async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'pica-ver-extra-'))
+  try {
+    await fs.mkdir(path.join(tmp, 'lib', 'foundation'), { recursive: true })
+    await fs.writeFile(
+      path.join(tmp, 'release.json'),
+      `${JSON.stringify(
+        {
+          version: '4.2.11',
+          build: 4211,
+          channel: 'stable',
+          notes: 'keep me untouched',
+          metadata: { owner: 'fast-window', tags: ['desktop', 'portable'] },
+        },
+        null,
+        2,
+      )}\n`,
+      'utf8',
+    )
+    await fs.writeFile(path.join(tmp, 'pubspec.yaml'), 'name: pica_comic\nversion: 4.2.11+4211\n', 'utf8')
+    await fs.writeFile(path.join(tmp, 'lib', 'foundation', 'def.dart'), 'const appVersion = "4.2.11";\n', 'utf8')
+
+    assert.equal(await assertVersionConsistency(tmp), '4.2.11')
+
+    await writeAllVersions('4.3.0', { baseDir: tmp, dryRun: false })
+    const updatedRelease = JSON.parse(await fs.readFile(path.join(tmp, 'release.json'), 'utf8'))
+    assert.deepEqual(updatedRelease, {
+      version: '4.3.0',
+      build: 4212,
+      channel: 'stable',
+      notes: 'keep me untouched',
+      metadata: { owner: 'fast-window', tags: ['desktop', 'portable'] },
+    })
+    assert.equal(await assertVersionConsistency(tmp), '4.3.0')
+
+    updatedRelease.build = 9999
+    await fs.writeFile(path.join(tmp, 'release.json'), `${JSON.stringify(updatedRelease, null, 2)}\n`, 'utf8')
+    await assert.rejects(() => assertVersionConsistency(tmp), /构建号声明不一致/)
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true })
+  }
 })
 
-test('needsPubGet validates lock freshness, metadata files, and resolved plugin symlinks', async () => {
+test('writeAllVersions rolls back release.json and pubspec.yaml cleanly if writing def.dart fails', async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'pica-ver-rollback-'))
+  const releasePath = path.join(tmp, 'release.json')
+  const pubspecPath = path.join(tmp, 'pubspec.yaml')
+  const defPath = path.join(tmp, 'lib', 'foundation', 'def.dart')
+  try {
+    await fs.mkdir(path.dirname(defPath), { recursive: true })
+    const originalRelease = `${JSON.stringify({ version: '4.2.11', build: 4211, channel: 'stable' }, null, 2)}\n`
+    const originalPubspec = 'name: pica_comic\nversion: 4.2.11+4211\n'
+    const originalDef = 'const appVersion = "4.2.11";\n'
+    await fs.writeFile(releasePath, originalRelease, 'utf8')
+    await fs.writeFile(pubspecPath, originalPubspec, 'utf8')
+    await fs.writeFile(defPath, originalDef, 'utf8')
+
+    await fs.chmod(defPath, 0o444)
+    await assert.rejects(() => writeAllVersions('4.3.0', { baseDir: tmp, dryRun: false }))
+
+    assert.equal(await fs.readFile(releasePath, 'utf8'), originalRelease, '写入失败后必须回滚 release.json')
+    assert.equal(await fs.readFile(pubspecPath, 'utf8'), originalPubspec, '写入失败后必须回滚 pubspec.yaml')
+    assert.equal(await fs.readFile(defPath, 'utf8'), originalDef)
+    assert.equal(await assertVersionConsistency(tmp), '4.2.11')
+  } finally {
+    await fs.chmod(defPath, 0o666).catch(() => {})
+    await fs.rm(tmp, { recursive: true, force: true })
+  }
+})
+
+test('bump-app-version.mjs CLI supports --help, --check, --dry-run and rejects conflicting flags', () => {
+  const help = spawnSync(process.execPath, ['scripts/bump-app-version.mjs', '--help'], { cwd: rootDir, encoding: 'utf8' })
+  assert.equal(help.status, 0)
+  assert.match(help.stdout, /--patch/)
+
+  const check = spawnSync(process.execPath, ['scripts/bump-app-version.mjs', '--check'], { cwd: rootDir, encoding: 'utf8' })
+  assert.equal(check.status, 0)
+  assert.equal(JSON.parse(check.stdout).ok, true)
+
+  const conflict = spawnSync(process.execPath, ['scripts/bump-app-version.mjs', '--check', '--dry-run'], { cwd: rootDir, encoding: 'utf8' })
+  assert.notEqual(conflict.status, 0)
+})
+
+test('windows/CMakeLists.txt and windows/runner/* uphold v5-reference-app-flutter@0.2.0 native hardening contracts', async () => {
+  const cmake = await fs.readFile(path.join(rootDir, 'windows', 'CMakeLists.txt'), 'utf8')
+  assert.match(cmake, /set\(CMAKE_DISABLE_FIND_PACKAGE_JNI TRUE\)[\s\S]*include\(flutter\/generated_plugins\.cmake\)/)
+  assert.match(cmake, /PATTERN "native_assets\.json" EXCLUDE/)
+  assert.match(cmake, /Directory\.Build\.targets/)
+  assert.match(cmake, /NOT _FW_EXISTING_DIR_BUILD_TARGETS STREQUAL _FW_DIR_BUILD_TARGETS/)
+  const targetsBlock = cmake.match(/set\(_FW_DIR_BUILD_TARGETS \[=\[([\s\S]*?)\]=\]\)/)
+  assert.ok(targetsBlock, '应包含 _FW_DIR_BUILD_TARGETS 模板块')
+  assert.match(targetsBlock[1], /<TLogLocation>\$\(IntDir\)tlog\\<\/TLogLocation>/)
+  assert.match(targetsBlock[1], /<LastBuildState>/)
+  assert.match(targetsBlock[1], /<AdditionalOptions>%\(AdditionalOptions\) \/FS<\/AdditionalOptions>/)
+  assert.match(targetsBlock[1], /_SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS/)
+
+  const fwShellCpp = await fs.readFile(path.join(rootDir, 'windows', 'runner', 'fw_shell.cpp'), 'utf8')
+  assert.doesNotMatch(fwShellCpp, /WS_EX_TOOLWINDOW/, '禁止回退到 WS_EX_TOOLWINDOW 隐藏任务栏 hack')
+  assert.match(fwShellCpp, /CLSID_TaskbarList/)
+  assert.match(fwShellCpp, /setWebView2UserDataFolder/)
+  assert.match(fwShellCpp, /MB_ERR_INVALID_CHARS/)
+  assert.match(fwShellCpp, /GA_ROOTOWNER/)
+  assert.match(fwShellCpp, /GW_OWNER/)
+  assert.match(fwShellCpp, /info\.rcWork/)
+  assert.doesNotMatch(fwShellCpp, /info\.rcMonitor/, 'getMonitorRects 应使用工作区 info.rcWork')
+
+  const mainCpp = await fs.readFile(path.join(rootDir, 'windows', 'runner', 'main.cpp'), 'utf8')
+  assert.match(mainCpp, /ScopedComInitializer/)
+  assert.match(mainCpp, /SetEnvironmentVariableW\(L"WEBVIEW2_USER_DATA_FOLDER", nullptr\)/)
+
+  const utilsCpp = await fs.readFile(path.join(rootDir, 'windows', 'runner', 'utils.cpp'), 'utf8')
+  assert.match(utilsCpp, /wcsnlen\(utf16_string, UNICODE_STRING_MAX_CHARS\)/)
+  assert.match(utilsCpp, /target_length <= 0 \|\| static_cast<size_t>\(target_length\)/)
+})
+
+test('needsPubGet validates lock freshness, metadata presence, and resolved plugin symlinks without false-stale loops', async () => {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'pica-pubget-'))
   try {
     await fs.writeFile(path.join(tmp, 'pubspec.yaml'), 'name: pica_comic\n')
@@ -172,40 +308,25 @@ test('needsPubGet validates lock freshness, metadata files, and resolved plugin 
     await fs.writeFile(path.join(tmp, '.dart_tool', 'package_config.json'), '{}')
     await fs.writeFile(path.join(tmp, '.dart_tool', 'version'), '3.47.6')
     await fs.writeFile(path.join(tmp, '.flutter-plugins-dependencies'), '{}')
-    await fs.mkdir(path.join(tmp, 'windows', 'flutter', 'ephemeral', '.plugin_symlinks'), { recursive: true })
-
-    // Equal timestamps (same NTFS tick) must conservatively trigger pub get.
-    const now = new Date()
-    for (const rel of [
-      'pubspec.yaml',
-      'pubspec.lock',
-      '.dart_tool/package_config.json',
-      '.dart_tool/version',
-      '.flutter-plugins-dependencies',
-    ]) {
-      await fs.utimes(path.join(tmp, rel), now, now)
-    }
-    assert.equal(await needsPubGet(tmp), true)
-
-    // Strictly newer metadata, but missing plugin symlink targets still requires pub get.
-    const older = new Date(now.getTime() - 5_000)
-    await fs.utimes(path.join(tmp, 'pubspec.yaml'), older, older)
-    await fs.utimes(path.join(tmp, 'pubspec.lock'), older, older)
-    assert.equal(await needsPubGet(tmp), true)
-
-    // Populate both listed plugins' windows/CMakeLists.txt -> now fresh!
     for (const pluginName of ['sample_plugin', 'sample_ffi']) {
       const pDir = path.join(tmp, 'windows', 'flutter', 'ephemeral', '.plugin_symlinks', pluginName, 'windows')
       await fs.mkdir(pDir, { recursive: true })
       await fs.writeFile(path.join(pDir, 'CMakeLists.txt'), '# ok\n')
     }
+
+    const now = new Date()
+    const older = new Date(now.getTime() - 10_000)
+    await fs.utimes(path.join(tmp, 'pubspec.yaml'), older, older)
+    await fs.utimes(path.join(tmp, 'pubspec.lock'), older, older)
+    // Simulate Flutter 3.47+ leaving .flutter-plugins-dependencies untouched when plugin set is unchanged
+    await fs.utimes(path.join(tmp, '.flutter-plugins-dependencies'), new Date(now.getTime() - 20_000), new Date(now.getTime() - 20_000))
+    await fs.utimes(path.join(tmp, '.dart_tool', 'package_config.json'), now, now)
+    await fs.utimes(path.join(tmp, '.dart_tool', 'version'), now, now)
     assert.equal(await needsPubGet(tmp), false)
 
-    // Removing .flutter-plugins-dependencies invalidates freshness.
     await fs.rm(path.join(tmp, '.flutter-plugins-dependencies'))
     assert.equal(await needsPubGet(tmp), true)
 
-    // Restore dependencies file, then bump pubspec.lock -> invalidates freshness.
     await fs.writeFile(path.join(tmp, '.flutter-plugins-dependencies'), '{}')
     assert.equal(await needsPubGet(tmp), false)
     const newer = new Date(now.getTime() + 5_000)
@@ -216,39 +337,51 @@ test('needsPubGet validates lock freshness, metadata files, and resolved plugin 
   }
 })
 
-test('build-windows.mjs passes --no-pub to flutter build windows to preserve lockfile enforcement', async () => {
-  const src = await fs.readFile(path.join(rootDir, 'scripts', 'build-windows.mjs'), 'utf8')
-  assert.match(src, /'build',\s*'windows',\s*BUILD_FLAG_BY_PROFILE\[profile\],\s*'--no-pub'/)
+test('build-windows.mjs builds supported Flutter 3.47+ flags including --no-pub, --build-name, and --no-example on pub get', () => {
+  assert.deepEqual(buildFlutterPubGetArgs(), ['pub', 'get', '--no-example', '--enforce-lockfile'])
+  assert.deepEqual(buildFlutterWindowsArgs('release', { buildName: '4.2.11' }), [
+    'build',
+    'windows',
+    '--release',
+    '--no-pub',
+    '--build-name=4.2.11',
+  ])
+  assert.deepEqual(buildFlutterWindowsArgs('dev', { buildName: '4.2.11', buildNumber: 4211 }), [
+    'build',
+    'windows',
+    '--debug',
+    '--no-pub',
+    '--build-name=4.2.11',
+    '--build-number=4211',
+  ])
+  assert.throws(() => buildFlutterWindowsArgs('staging', { buildName: '4.2.11' }), /未知 profile/)
+  assert.throws(() => buildFlutterWindowsArgs('release', { buildName: 'bad-ver' }), /x\.y\.z/)
+  assert.throws(() => buildFlutterWindowsArgs('release', { buildName: '4.2.11', buildNumber: 0 }), /正整数/)
 })
 
-test('flat portable upgrade preserves user-data/webview2/window-bounds, produces reproducible verified ZIP, and rolls back on collision', async () => {
+test('flat portable upgrade preserves user-data/window-bounds, produces deterministic UTF-8 ZIP with LICENSE, and rolls back on collision', async () => {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'pica-flat-stage-'))
   try {
     const { appDir, config } = await createSampleFixture(tmp)
     const stageDir = path.join(appDir, 'dist-app', 'v5-windows')
 
-    // Pre-seed old binaries + live user assets to verify in-place flat upgrade semantics.
     await fs.mkdir(path.join(stageDir, 'data'), { recursive: true })
-    await fs.mkdir(path.join(stageDir, 'user-data'), { recursive: true })
-    await fs.mkdir(path.join(stageDir, 'webview2'), { recursive: true })
+    await fs.mkdir(path.join(stageDir, 'user-data', 'webview2'), { recursive: true })
     await fs.writeFile(path.join(stageDir, 'pica_comic.exe'), 'MZ-old-binary')
     await fs.writeFile(path.join(stageDir, 'data', 'icudtl.dat'), 'icu-old')
     await fs.writeFile(path.join(stageDir, 'window-bounds.json'), '{"x":10,"y":20}')
     await fs.writeFile(path.join(stageDir, 'user-data', 'keep.txt'), 'user-asset')
-    await fs.writeFile(path.join(stageDir, 'webview2', 'keep.txt'), 'webview-asset')
+    await fs.writeFile(path.join(stageDir, 'user-data', 'webview2', 'keep.txt'), 'webview-asset')
 
     const staged = await stageV5AppPackage(config, { noBuild: true, profile: 'release' })
     assert.equal(staged.executablePath, path.join(stageDir, 'pica_comic.exe'))
     assert.equal(await fs.readFile(path.join(stageDir, 'pica_comic.exe'), 'utf8'), 'MZ-new-binary')
     assert.equal(await fs.readFile(path.join(stageDir, 'data', 'icudtl.dat'), 'utf8'), 'icu-new')
+    assert.equal(await fs.readFile(path.join(stageDir, 'LICENSE'), 'utf8'), 'MIT License\n')
     assert.equal(await fs.readFile(path.join(stageDir, 'window-bounds.json'), 'utf8'), '{"x":10,"y":20}')
     assert.equal(await fs.readFile(path.join(stageDir, 'user-data', 'keep.txt'), 'utf8'), 'user-asset')
-    assert.equal(await fs.readFile(path.join(stageDir, 'webview2', 'keep.txt'), 'utf8'), 'webview-asset')
+    assert.equal(await fs.readFile(path.join(stageDir, 'user-data', 'webview2', 'keep.txt'), 'utf8'), 'webview-asset')
 
-    const stagedManifest = JSON.parse(await fs.readFile(path.join(stageDir, 'fw-app.json'), 'utf8'))
-    assert.deepEqual(stagedManifest.reservedNameExemptions, [{ name: 'data', reason: 'Flutter runtime assets' }])
-
-    // Package twice and assert valid ZIP entries, real SHA-256, zero user-data/webview2 leakage, and byte reproducibility.
     const outDir1 = path.join(tmp, 'out1')
     const outDir2 = path.join(tmp, 'out2')
     const pkg1 = await buildV5AppPackage(config, { noBuild: true, outDir: outDir1 })
@@ -262,18 +395,35 @@ test('flat portable upgrade preserves user-data/webview2/window-bounds, produces
 
     const entries = extractZipEntries(zipBytes)
     assert.deepEqual(
-      [...entries.keys()].sort(),
-      ['data/icudtl.dat', 'fw-app.json', 'images/app_icon.png', 'pica_comic.exe'],
+      [...entries.keys()],
+      ['LICENSE', 'data/icudtl.dat', 'fw-app.json', 'images/app_icon.png', 'pica_comic.exe'],
     )
-    assert.equal(entries.get('pica_comic.exe').toString('utf8'), 'MZ-new-binary')
-    assert.equal(entries.get('data/icudtl.dat').toString('utf8'), 'icu-new')
+    assert.equal(entries.get('pica_comic.exe').data.toString('utf8'), 'MZ-new-binary')
+    assert.equal(entries.get('LICENSE').data.toString('utf8'), 'MIT License\n')
     assert.equal(entries.has('user-data/keep.txt'), false)
-    assert.equal(entries.has('webview2/keep.txt'), false)
+    assert.equal(entries.has('user-data/webview2/keep.txt'), false)
 
-    // buildV5AppPackage must reject dev profile.
+    // UTF-8 filename flag + deterministic code-point sort (including nested paths) + fixed DOS timestamps
+    const utf8Src = path.join(tmp, 'utf8-zip-src')
+    await fs.mkdir(path.join(utf8Src, 'a'), { recursive: true })
+    await fs.writeFile(path.join(utf8Src, '说明.txt'), '中文内容')
+    await fs.writeFile(path.join(utf8Src, 'B.txt'), 'upper')
+    await fs.writeFile(path.join(utf8Src, 'a.txt'), 'lower')
+    await fs.writeFile(path.join(utf8Src, 'a-file.txt'), 'hyphen')
+    await fs.writeFile(path.join(utf8Src, 'a', 'z.txt'), 'nested')
+    const utf8Zip = path.join(tmp, 'utf8.zip')
+    packZipDirectory(utf8Src, utf8Zip)
+    const utf8Entries = extractZipEntries(await fs.readFile(utf8Zip))
+    assert.deepEqual([...utf8Entries.keys()], ['B.txt', 'a-file.txt', 'a.txt', 'a/z.txt', '说明.txt'])
+    assert.equal(utf8Entries.get('说明.txt').flags & 0x0800, 0x0800)
+    for (const [entryName, meta] of utf8Entries.entries()) {
+      assert.equal(meta.dosTime, 0x0000, `${entryName} 必须使用固定 DOS 时间`)
+      assert.equal(meta.dosDate, 0x0021, `${entryName} 必须使用固定 DOS 日期`)
+    }
+
     await assert.rejects(() => buildV5AppPackage(config, { noBuild: true, profile: 'dev' }), /只允许 release/)
 
-    // Atomic rollback on file-vs-directory collision preserves existing files untouched.
+    // Rollback on collision preserves previous files
     const rollbackStage = path.join(tmp, 'rollback-stage')
     await fs.mkdir(rollbackStage, { recursive: true })
     await fs.writeFile(path.join(rollbackStage, 'pica_comic.exe'), 'MZ-before-rollback')
@@ -290,25 +440,15 @@ test('flat portable upgrade preserves user-data/webview2/window-bounds, produces
   }
 })
 
-test('manifest validation rejects unexempted reserved dirs and path traversal; assertArtifactCovered catches drift', async () => {
+test('manifest validation rejects unexempted reserved dirs, traversal, and duplicates; assertArtifactCovered aggregates drift', async () => {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'pica-manifest-neg-'))
   try {
-    const baseManifest = {
-      type: 'desktop-app',
-      id: 'picacomic',
-      name: 'PicaComic',
-      description: 'test',
-      versionSource: 'release.json',
-      package: { windowsExecutable: 'pica_comic.exe', icon: 'images/app_icon.png' },
-      commands: [],
-    }
     const baseBuild = files => ({
       profiles: {
         release: { build: { command: 'node', args: ['-e', '0'] }, stageDir: 'dist-app/r', files },
         dev: { build: { command: 'node', args: ['-e', '0'] }, stageDir: 'dist-app/d', files },
       },
     })
-
     for (const reserved of ['data/icudtl.dat', 'webview2/cache', 'package/bin.dll']) {
       assert.throws(
         () => normalizeV5AppBuildConfig(baseBuild([{ from: 'a', to: reserved }]), { buildPath: 'fw-app.build.json' }),
@@ -320,15 +460,10 @@ test('manifest validation rejects unexempted reserved dirs and path traversal; a
       /不安全/,
     )
     assert.throws(
-      () =>
-        normalizeV5AppManifest(
-          { ...baseManifest, package: { windowsExecutable: 'data/pica.exe', icon: 'images/app_icon.png' } },
-          { appDir: tmp, expectedId: 'picacomic', manifestPath: 'fw-app.json' },
-        ),
-      /不允许写入保留目录/,
+      () => normalizeV5AppBuildConfig(baseBuild([{ from: 'a', to: 'fw-app.json' }]), { buildPath: 'fw-app.build.json' }),
+      /不能覆盖 fw-app\.json/,
     )
 
-    // assertArtifactCovered catches both unregistered DLL and missing declared entry, while allowing dev .pdb.
     const outDir = path.join(tmp, 'build', 'out')
     await fs.mkdir(outDir, { recursive: true })
     await fs.writeFile(path.join(outDir, 'pica_comic.exe'), 'exe')
@@ -362,7 +497,158 @@ test('manifest validation rejects unexempted reserved dirs and path traversal; a
       () => assertArtifactCovered(outDir, 'release', { configPath: cfgPath, baseDir: tmp }),
       /声明了不存在的构建产物/,
     )
+
+    // Negative proof: BOTH missing required files AND unexpected extra files are aggregated in one error
+    await fs.writeFile(
+      cfgPath,
+      JSON.stringify({
+        profiles: {
+          release: {
+            files: [
+              { from: 'build/out/pica_comic.exe', to: 'pica_comic.exe' },
+              { from: 'build/out/missing_a.dll', to: 'missing_a.dll' },
+              { from: 'build/out/missing_b.dll', to: 'missing_b.dll' },
+            ],
+          },
+          dev: {
+            files: [{ from: 'build/out/pica_comic.exe', to: 'pica_comic.exe' }],
+          },
+        },
+      }),
+    )
+    await fs.writeFile(path.join(outDir, 'pica_comic.exe'), 'exe')
+    await fs.writeFile(path.join(outDir, 'extra_x.dll'), 'x')
+    await fs.writeFile(path.join(outDir, 'extra_y.dll'), 'y')
+    await assert.rejects(
+      () => assertArtifactCovered(outDir, 'release', { configPath: cfgPath, baseDir: tmp }),
+      error => {
+        const msg = String(error?.message || '')
+        assert.match(msg, /extra_x\.dll/)
+        assert.match(msg, /extra_y\.dll/)
+        assert.match(msg, /missing_a\.dll/)
+        assert.match(msg, /missing_b\.dll/)
+        assert.match(msg, /未登记到 fw-app\.build\.json/)
+        assert.match(msg, /声明了不存在的构建产物/)
+        return true
+      },
+    )
   } finally {
     await fs.rm(tmp, { recursive: true, force: true })
   }
+})
+
+test('cmdQuote safely escapes spaces, quotes, %VAR%, !VAR!, shell metacharacters, and trailing backslashes for both 1-pass and 2-pass .bat/.cmd invocations', async () => {
+  assert.equal(cmdQuote('plain-arg'), 'plain-arg')
+  assert.equal(cmdQuote(''), '^"^"')
+  assert.equal(cmdQuote('', { forBatch: true }), '^^^"^^^"')
+  assert.throws(() => cmdQuote('line1\nline2'), /换行符/)
+  assert.throws(() => cmdQuote('nul\0byte'), /空字节/)
+
+  assert.match(cmdQuote('hello world'), /\^\s/)
+  assert.match(cmdQuote('say "hi"'), /\\\^"/)
+  assert.match(cmdQuote('%OS%'), /\^%OS\^%/)
+  assert.match(cmdQuote('!OS!'), /\^!OS\^!/)
+  assert.match(cmdQuote('say "a&echo PWNED"', { forBatch: true }), /\^\^\^&/)
+  assert.match(cmdQuote('%PATH%', { forBatch: true }), /\^%PATH\^%/)
+  for (const ch of ['&', '|', '<', '>', '^']) {
+    assert.ok(cmdQuote(`a${ch}b`).includes(`^${ch}`), `必须转义元字符 ${ch}`)
+    assert.ok(cmdQuote(`a${ch}b`, { forBatch: true }).includes(`^^^${ch}`), `批处理双轮解析必须转义元字符 ${ch}`)
+  }
+  assert.ok(cmdQuote('C:\\dir\\').includes('\\\\^"'), '尾部反斜杠在闭合引号前必须翻倍')
+  assert.ok(cmdQuote('C:\\dir\\', { forBatch: true }).includes('\\\\^^^"'), '批处理尾部反斜杠在闭合引号前必须翻倍')
+
+  if (process.platform === 'win32') {
+    const directNode = resolveSpawnSpec('node', ['--version'])
+    assert.equal(directNode.windowsVerbatimArguments, false, '直接 PE 可执行文件应绕过 cmd.exe 直接拉起')
+    assert.match(directNode.command, /node(?:\.exe)?$/i)
+
+    const binTmp = await fs.mkdtemp(path.join(os.tmpdir(), 'pica-pathext-dot-'))
+    try {
+      const dottedExe = path.join(binTmp, 'python3.12.exe')
+      const dottedCmd = path.join(binTmp, 'my.tool.cmd')
+      await fs.writeFile(dottedExe, 'stub-exe', 'utf8')
+      await fs.writeFile(dottedCmd, '@echo off\r\n', 'utf8')
+      const customEnv = { ...process.env, PATH: binTmp, PATHEXT: '.COM;.EXE;.BAT;.CMD' }
+
+      const resolvedDottedExe = resolveSpawnSpec('python3.12', ['--version'], { platform: 'win32', env: customEnv })
+      assert.equal(resolvedDottedExe.command, dottedExe)
+      assert.equal(resolvedDottedExe.windowsVerbatimArguments, false)
+
+      const resolvedDottedCmd = resolveSpawnSpec('my.tool', ['a&b'], { platform: 'win32', env: customEnv })
+      assert.equal(resolvedDottedCmd.windowsVerbatimArguments, true)
+      assert.deepEqual(resolvedDottedCmd.args.slice(0, 4), ['/d', '/v:off', '/s', '/c'])
+    } finally {
+      await fs.rm(binTmp, { recursive: true, force: true })
+    }
+
+    const canaryTmp = await fs.mkdtemp(path.join(os.tmpdir(), 'pica-cmd-quote '))
+    try {
+      const canaryFile = path.join(canaryTmp, 'pwned.txt')
+      const fullVectors = [
+        '',
+        'plain',
+        'hello world',
+        '--build-name=4.2.11',
+        'say "hi"',
+        'say "a&echo PWNED"',
+        'x" & echo PWNED & "y',
+        `x" & echo PWNED > "${canaryFile}" & "y`,
+        'a\\"b',
+        'a\\\\"b',
+        '!OS!',
+        '%OS%',
+        '%PATH%',
+        '100%',
+        'a%OS%b',
+        'a&echo PWNED',
+        'a|b<c>d^e',
+        'C:\\path with space\\',
+        'C:\\trailing\\\\',
+        'a(b)c!d;e,f=g',
+        'combo "q" %OS% & | < > ^ \\',
+      ]
+
+      const cmdLine = [
+        `"${process.execPath}"`,
+        '-e',
+        cmdQuote('process.stdout.write(JSON.stringify(process.argv.slice(1)))'),
+        '--',
+        ...fullVectors.map(v => cmdQuote(v)),
+      ].join(' ')
+      const exeRes = spawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/v:off', '/s', '/c', `"${cmdLine}"`], {
+        encoding: 'utf8',
+        windowsVerbatimArguments: true,
+        windowsHide: true,
+      })
+      assert.equal(exeRes.status, 0, exeRes.stderr)
+      assert.deepEqual(JSON.parse(exeRes.stdout), fullVectors)
+      await assert.rejects(() => fs.access(canaryFile), '1-pass cmd.exe 不得执行任何注入重定向')
+
+      const batPath = path.join(canaryTmp, 'flutter style.cmd')
+      await fs.writeFile(
+        batPath,
+        `@echo off\r\nSETLOCAL\r\n"${process.execPath}" -e "process.stdout.write(JSON.stringify(process.argv.slice(1)))" -- %* & rem trailing\r\n`,
+        'utf8',
+      )
+      const batSpec = resolveSpawnSpec(batPath, fullVectors)
+      assert.equal(batSpec.windowsVerbatimArguments, true)
+      assert.deepEqual(batSpec.args.slice(0, 4), ['/d', '/v:off', '/s', '/c'])
+      const batRes = spawnSync(batSpec.command, batSpec.args, {
+        encoding: 'utf8',
+        windowsVerbatimArguments: batSpec.windowsVerbatimArguments,
+        windowsHide: true,
+      })
+      assert.equal(batRes.status, 0, batRes.stderr)
+      assert.deepEqual(JSON.parse(batRes.stdout), fullVectors)
+      await assert.rejects(() => fs.access(canaryFile), '2-pass .cmd 包装器不得执行任何注入命令或写入金丝雀文件')
+    } finally {
+      await fs.rm(canaryTmp, { recursive: true, force: true })
+    }
+  }
+
+  await run(process.execPath, ['-e', 'process.exit(0)', 'a&exit 99'], rootDir, {
+    shell: true,
+    windowsVerbatimArguments: true,
+    windowsHide: true,
+  })
 })

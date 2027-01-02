@@ -2,20 +2,56 @@ import fs from 'node:fs/promises'
 import path from 'node:path'
 import process from 'node:process'
 import { fileURLToPath } from 'node:url'
-import { rootDir, run } from './lib/v5-app-packaging.mjs'
+import { parseSemverStrict, readJson, rootDir, run } from './lib/v5-app-packaging.mjs'
 
 const BUILD_FLAG_BY_PROFILE = { release: '--release', dev: '--debug' }
 const OUTPUT_DIR_BY_PROFILE = { release: 'Release', dev: 'Debug' }
 const DEV_IGNORED_SYMBOL_EXTS = new Set(['.pdb', '.ilk', '.exp', '.lib'])
 
+function compareCodePoint(left, right) {
+  if (left < right) return -1
+  if (left > right) return 1
+  return 0
+}
+
+export function buildFlutterPubGetArgs() {
+  return ['pub', 'get', '--no-example', '--enforce-lockfile']
+}
+
+export function buildFlutterWindowsArgs(profile, { buildName = '', buildNumber = null } = {}) {
+  if (!(profile in BUILD_FLAG_BY_PROFILE)) {
+    throw new Error(`未知 profile: ${profile}`)
+  }
+  const args = ['build', 'windows', BUILD_FLAG_BY_PROFILE[profile], '--no-pub']
+  if (buildName) {
+    const validName = parseSemverStrict(buildName)
+    if (!validName) {
+      throw new Error(`buildName 必须是 x.y.z 格式: ${buildName}`)
+    }
+    args.push(`--build-name=${validName}`)
+  }
+  if (buildNumber !== null && buildNumber !== undefined) {
+    if (!Number.isInteger(buildNumber) || buildNumber <= 0) {
+      throw new Error(`buildNumber 必须是正整数: ${buildNumber}`)
+    }
+    args.push(`--build-number=${buildNumber}`)
+  }
+  return args
+}
+
 function parseArgs(argv) {
   const out = { profile: 'release' }
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]
-    if (arg === '--profile' && i + 1 < argv.length) {
-      const profile = String(argv[++i] || '').trim()
+    if (arg === '--profile') {
+      const value = argv[i + 1]
+      if (value === undefined || value.startsWith('-') || !value.trim()) {
+        throw new Error('参数 --profile 缺少取值')
+      }
+      const profile = value.trim()
       if (!(profile in BUILD_FLAG_BY_PROFILE)) throw new Error(`未知 profile: ${profile}`)
       out.profile = profile
+      i += 1
       continue
     }
     throw new Error(`未知参数: ${arg}`)
@@ -47,19 +83,25 @@ export async function assertArtifactCovered(
     .map(entry => entry.name)
     .filter(name => !(profile === 'dev' && DEV_IGNORED_SYMBOL_EXTS.has(path.extname(name).toLowerCase())))
 
-  const missingInConfig = actualEntries.filter(name => !covered.has(name)).sort()
-  if (missingInConfig.length > 0) {
-    throw new Error(
-      `构建产物存在未登记到 fw-app.build.json (${profile}) 的顶层条目: ${missingInConfig.join(', ')}`,
-    )
-  }
-
-  for (const name of covered) {
+  const missingInConfig = actualEntries.filter(name => !covered.has(name)).sort(compareCodePoint)
+  const missingOnDisk = []
+  for (const name of [...covered].sort(compareCodePoint)) {
     const full = path.join(outDir, name)
     const exists = await fs.access(full).then(() => true).catch(() => false)
     if (!exists) {
-      throw new Error(`fw-app.build.json (${profile}) 声明了不存在的构建产物: ${prefix}${name}`)
+      missingOnDisk.push(`${prefix}${name}`)
     }
+  }
+
+  const errors = []
+  if (missingInConfig.length > 0) {
+    errors.push(`未登记到 fw-app.build.json (${profile}) 的顶层条目: ${missingInConfig.join(', ')}`)
+  }
+  if (missingOnDisk.length > 0) {
+    errors.push(`fw-app.build.json (${profile}) 声明了不存在的构建产物: ${missingOnDisk.join(', ')}`)
+  }
+  if (errors.length > 0) {
+    throw new Error(`构建产物清单不匹配: ${errors.join('；')}`)
   }
 }
 
@@ -91,9 +133,12 @@ export async function needsPubGet(baseDir = rootDir) {
       fs.stat(path.join(baseDir, 'pubspec.lock')),
       fs.stat(symlinksDir),
     ])
-    if (!symlinksStat.isDirectory()) return true
+    if (!symlinksStat.isDirectory() || !pluginsDepsStat.isFile()) return true
+    // `.flutter-plugins-dependencies` is intentionally left untouched by Flutter 3.47+ when the
+    // resolved plugin list does not change, so only check its presence; use `package_config.json`
+    // and `.dart_tool/version` (unconditionally rewritten by `flutter pub get`) for freshness.
     const newestInputMs = Math.max(yamlStat.mtimeMs, lockStat.mtimeMs)
-    if (pkgStat.mtimeMs <= newestInputMs || versionStat.mtimeMs <= newestInputMs || pluginsDepsStat.mtimeMs <= newestInputMs) {
+    if (pkgStat.mtimeMs < newestInputMs || versionStat.mtimeMs < newestInputMs) {
       return true
     }
     const generatedCmake = await fs.readFile(generatedPluginsPath, 'utf8')
@@ -111,14 +156,27 @@ export async function needsPubGet(baseDir = rootDir) {
 
 async function main() {
   const { profile } = parseArgs(process.argv.slice(2))
-  if (await needsPubGet(rootDir)) {
-    await run('flutter', ['pub', 'get', '--enforce-lockfile'], rootDir)
+  const releaseMeta = await readJson(path.join(rootDir, 'release.json'))
+  const buildName = parseSemverStrict(releaseMeta?.version)
+  if (!buildName) {
+    throw new Error(`release.json.version 必须是 x.y.z 格式: ${String(releaseMeta?.version ?? '')}`)
   }
-  await run('flutter', ['build', 'windows', BUILD_FLAG_BY_PROFILE[profile], '--no-pub'], rootDir)
+  let buildNumber = null
+  if (releaseMeta?.build !== undefined) {
+    if (!Number.isInteger(releaseMeta.build) || releaseMeta.build <= 0) {
+      throw new Error(`release.json.build 必须是正整数: ${String(releaseMeta.build)}`)
+    }
+    buildNumber = releaseMeta.build
+  }
+
+  if (await needsPubGet(rootDir)) {
+    await run('flutter', buildFlutterPubGetArgs(), rootDir)
+  }
+  await run('flutter', buildFlutterWindowsArgs(profile, { buildName, buildNumber }), rootDir)
 
   const outDir = path.join(rootDir, 'build', 'windows', 'x64', 'runner', OUTPUT_DIR_BY_PROFILE[profile])
   await assertArtifactCovered(outDir, profile)
-  console.log(JSON.stringify({ ok: true, profile, outDir }))
+  console.log(JSON.stringify({ ok: true, profile, buildName, outDir }))
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))) {

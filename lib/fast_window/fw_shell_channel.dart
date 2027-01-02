@@ -11,17 +11,33 @@ class WindowsFwWindowDriver implements FwWindowDriver {
   WindowsFwWindowDriver({
     required Future<void> Function() onTrayShow,
     required Future<void> Function() onTrayQuit,
+    MethodChannel? channel,
   })  : _onTrayShow = onTrayShow,
-        _onTrayQuit = onTrayQuit {
+        _onTrayQuit = onTrayQuit,
+        _channel = channel ?? defaultChannel {
     _channel.setMethodCallHandler(_handleNativeCall);
   }
 
-  static const MethodChannel _channel = MethodChannel('com.fastwindow.picacomic/shell');
+  static const String channelName = 'com.fastwindow.picacomic/shell';
+  static const MethodChannel defaultChannel = MethodChannel(channelName);
 
+  /// 在窗口驱动实例创建前，直接通过原生通道预设 `WEBVIEW2_USER_DATA_FOLDER`，
+  /// 确保业务初始化与 `runApp()` 期间任何 WebView2 初始化都落入便携 `user-data/webview2`。
+  static Future<void> setWebView2UserDataFolderOnChannel(
+    String path, {
+    MethodChannel? channel,
+  }) async {
+    await (channel ?? defaultChannel).invokeMethod<void>(
+      'setWebView2UserDataFolder',
+      {'path': path},
+    );
+  }
+
+  final MethodChannel _channel;
   final Future<void> Function() _onTrayShow;
   final Future<void> Function() _onTrayQuit;
 
-  Future<dynamic> _handleNativeCall(MethodCall call) async {
+  Future<void> _handleNativeCall(MethodCall call) async {
     switch (call.method) {
       case 'onTrayShow':
         await _onTrayShow();
@@ -31,8 +47,14 @@ class WindowsFwWindowDriver implements FwWindowDriver {
   }
 
   @override
+  Future<void> setWebView2UserDataFolder(String path) =>
+      setWebView2UserDataFolderOnChannel(path, channel: _channel);
+
+  @override
   Future<WindowBounds?> getPhysicalBounds() async {
-    final raw = await _channel.invokeMapMethod<String, dynamic>('getPhysicalBounds');
+    final raw = await _channel.invokeMapMethod<String, dynamic>(
+      'getPhysicalBounds',
+    );
     if (raw == null) return null;
     final x = raw['x'];
     final y = raw['y'];
@@ -49,16 +71,21 @@ class WindowsFwWindowDriver implements FwWindowDriver {
 
   @override
   Future<List<MonitorRect>> getMonitorRects() async {
-    final rawList = await _channel.invokeListMethod<dynamic>('getMonitorRects');
+    final rawList = await _channel.invokeListMethod<Object?>('getMonitorRects');
     if (rawList == null) return const [];
     final out = <MonitorRect>[];
     for (final item in rawList) {
-      if (item is Map) {
+      if (item is Map<Object?, Object?>) {
         final x = item['x'];
         final y = item['y'];
         final width = item['width'];
         final height = item['height'];
-        if (x is int && y is int && width is int && height is int && width > 0 && height > 0) {
+        if (x is int &&
+            y is int &&
+            width is int &&
+            height is int &&
+            width > 0 &&
+            height > 0) {
           out.add(MonitorRect(x: x, y: y, width: width, height: height));
         }
       }
@@ -134,9 +161,18 @@ class WindowsFwWindowDriver implements FwWindowDriver {
     // 同步经 Win32 STD_OUTPUT_HANDLE 管道直写，规避 GUI 子系统 CRT 缓冲吞输出。
     try {
       await _channel.invokeMethod<void>('writeStdoutLine', {'line': line});
-    } catch (_) {
-      stdout.writeln(line);
-      await stdout.flush();
+    } on MissingPluginException {
+      try {
+        stdout.writeln(line);
+        await stdout.flush();
+      } on StdoutException {
+        // GUI process without attached stdout stream.
+      }
     }
+  }
+
+  @override
+  Future<void> dispose() async {
+    _channel.setMethodCallHandler(null);
   }
 }

@@ -1,5 +1,6 @@
 import fs from 'node:fs/promises'
 import path from 'node:path'
+import process from 'node:process'
 import { fileURLToPath } from 'node:url'
 
 const __filename = fileURLToPath(import.meta.url)
@@ -40,6 +41,24 @@ export function normalizeRel(raw, field) {
   const parts = rel.split('/')
   if (parts.some(part => !part || part === '.' || part === '..')) throw new Error(`${field} 不安全: ${rel}`)
   return rel
+}
+
+export function isPathWithinBoundary(candidatePath, boundaryDir, { allowSame = false } = {}) {
+  if (typeof candidatePath !== 'string' || !candidatePath.trim()) return false
+  if (typeof boundaryDir !== 'string' || !boundaryDir.trim()) return false
+  const resolvedCandidate = path.resolve(candidatePath)
+  const resolvedBoundary = path.resolve(boundaryDir)
+  const normCandidate = process.platform === 'win32' ? resolvedCandidate.toLowerCase() : resolvedCandidate
+  const normBoundary = process.platform === 'win32' ? resolvedBoundary.toLowerCase() : resolvedBoundary
+  if (normCandidate === normBoundary) return allowSame
+  const boundaryWithSep = normBoundary.endsWith(path.sep) ? normBoundary : `${normBoundary}${path.sep}`
+  return normCandidate.startsWith(boundaryWithSep)
+}
+
+export function assertPathWithinBoundary(candidatePath, boundaryDir, label) {
+  if (!isPathWithinBoundary(candidatePath, boundaryDir, { allowSame: false })) {
+    throw new Error(`${label}越界（必须严格位于目标目录内）: ${candidatePath}`)
+  }
 }
 
 export function isReservedPackageEntryName(name) {

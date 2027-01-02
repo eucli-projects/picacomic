@@ -33,11 +33,17 @@ function crc32(buffer) {
   return (checksum ^ 0xffffffff) >>> 0
 }
 
+function compareCodePoint(left, right) {
+  if (left < right) return -1
+  if (left > right) return 1
+  return 0
+}
+
 function collectFiles(sourceDir) {
   const files = []
   const walk = (currentDir, prefix) => {
     const entries = readdirSync(currentDir, { withFileTypes: true }).sort((left, right) =>
-      left.name.localeCompare(right.name),
+      compareCodePoint(left.name, right.name),
     )
     for (const entry of entries) {
       const absolute = path.join(currentDir, entry.name)
@@ -46,10 +52,13 @@ function collectFiles(sourceDir) {
         walk(absolute, relative)
       } else if (entry.isFile()) {
         files.push({ absolute, relative })
+      } else {
+        throw new Error(`商店包不支持非普通文件/目录条目（如符号链接）: ${relative}`)
       }
     }
   }
   walk(sourceDir, '')
+  files.sort((left, right) => compareCodePoint(left.relative, right.relative))
   return files
 }
 

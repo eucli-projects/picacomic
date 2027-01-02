@@ -1,6 +1,8 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'fs_atomic.dart';
+
 /// 非默认启动覆写的来源（优先级：`cli > env > launchFile`）。
 enum LaunchOverrideSource {
   cli('CLI 参数'),
@@ -53,16 +55,21 @@ class LaunchConfig {
 
   static const String launchConfigFileName = 'launch.local.json';
   static const String userDataDirName = 'user-data';
-  static const String webviewDirName = 'webview2';
+  static const String cacheDirName = 'cache';
+  static const String webview2DirName = 'webview2';
   static const String windowBoundsFileName = 'window-bounds.json';
   static const String singleInstanceFileName = 'single-instance.json';
   static const String envInstance = 'PICACOMIC_INSTANCE';
   static const String envDataDir = 'PICACOMIC_DATA_DIR';
 
   static const Set<String> _allowedFileKeys = {'instance', 'dataDir'};
-  static final RegExp _validInstancePattern = RegExp(r'^[A-Za-z0-9][A-Za-z0-9._-]*$');
+  static final RegExp _validInstancePattern = RegExp(
+    r'^[A-Za-z0-9][A-Za-z0-9._-]*$',
+  );
   static final RegExp _windowsAbsPathPattern = RegExp(r'^[A-Za-z]:[\\/]');
-  static final RegExp _windowsUncPathPattern = RegExp(r'^\\\\[^\\/\s]+\\[^\\/\s]+');
+  static final RegExp _windowsUncPathPattern = RegExp(
+    r'^\\\\[^\\/\s]+\\[^\\/\s]+',
+  );
 
   final String exeDir;
   final _ResolvedOverride<String>? _instance;
@@ -79,19 +86,20 @@ class LaunchConfig {
   String get instanceRoot => dataDirOverride ?? exeDir;
 
   /// 实际生效的用户数据目录（`<instanceRoot>/user-data`）。
-  String get userDataDir => _join(instanceRoot, userDataDirName);
+  String get userDataDir => joinPath(instanceRoot, userDataDirName);
 
   /// 真实默认用户数据目录（供设置页/状态展示与覆写对照）。
-  String get defaultUserDataDir => _join(defaultInstanceRoot, userDataDirName);
+  String get defaultUserDataDir =>
+      joinPath(defaultInstanceRoot, userDataDirName);
 
   /// 应用缓存目录（收口在 `user-data/cache`）。
-  String get cacheDir => _join(userDataDir, 'cache');
+  String get cacheDir => joinPath(userDataDir, cacheDirName);
 
-  /// 内嵌 WebView2 数据目录（收口在 `<instanceRoot>/webview2`）。
-  String get webviewDataDir => _join(instanceRoot, webviewDirName);
+  /// Windows WebView2 用户数据目录（收口在 `user-data/webview2`）。
+  String get webview2Dir => joinPath(userDataDir, webview2DirName);
 
   /// 窗口几何记忆文件路径（收口在 `<instanceRoot>/window-bounds.json`）。
-  String get windowBoundsPath => _join(instanceRoot, windowBoundsFileName);
+  String get windowBoundsPath => joinPath(instanceRoot, windowBoundsFileName);
 
   String desktopIdentifier(String base) {
     final inst = instance;
@@ -101,20 +109,24 @@ class LaunchConfig {
   List<LaunchOverrideEntry> get activeOverrides {
     final out = <LaunchOverrideEntry>[];
     if (_instance != null) {
-      out.add(LaunchOverrideEntry(
-        key: 'instance',
-        label: '实例标识',
-        value: _instance.value,
-        source: _instance.source,
-      ));
+      out.add(
+        LaunchOverrideEntry(
+          key: 'instance',
+          label: '实例标识',
+          value: _instance.value,
+          source: _instance.source,
+        ),
+      );
     }
     if (_dataDir != null) {
-      out.add(LaunchOverrideEntry(
-        key: 'dataDirOverride',
-        label: '实例数据根目录',
-        value: _dataDir.value,
-        source: _dataDir.source,
-      ));
+      out.add(
+        LaunchOverrideEntry(
+          key: 'dataDirOverride',
+          label: '实例数据根目录',
+          value: _dataDir.value,
+          source: _dataDir.source,
+        ),
+      );
     }
     return out;
   }
@@ -125,26 +137,41 @@ class LaunchConfig {
   String singleInstanceStatePath({
     required String desktopIdentifier,
     Map<String, String>? env,
+    bool? isWindows,
   }) {
     if (dataDirOverride != null) {
-      return _join(instanceRoot, singleInstanceFileName);
+      return joinPath(instanceRoot, singleInstanceFileName);
     }
     final environment = env ?? Platform.environment;
     final safeId = _safePathSegment(desktopIdentifier);
-    if (Platform.isWindows) {
+    final windows = isWindows ?? Platform.isWindows;
+    if (windows) {
       final base = environment['LOCALAPPDATA'] ?? environment['APPDATA'];
       if (base != null && base.trim().isNotEmpty) {
-        return _join(_join(_join(_join(base, 'FastWindow'), 'RegisteredApps'), safeId),
-            singleInstanceFileName);
+        return joinPath(
+          joinPath(
+            joinPath(joinPath(base, 'FastWindow'), 'RegisteredApps'),
+            safeId,
+          ),
+          singleInstanceFileName,
+        );
       }
     }
     final xdg = environment['XDG_RUNTIME_DIR'];
     if (xdg != null && xdg.trim().isNotEmpty) {
-      return _join(_join(_join(_join(xdg, 'fast-window'), 'registered-apps'), safeId),
-          singleInstanceFileName);
+      return joinPath(
+        joinPath(
+          joinPath(joinPath(xdg, 'fast-window'), 'registered-apps'),
+          safeId,
+        ),
+        singleInstanceFileName,
+      );
     }
-    return _join(
-      _join(_join(Directory.systemTemp.path, 'fast-window-registered-apps'), safeId),
+    return joinPath(
+      joinPath(
+        joinPath(Directory.systemTemp.path, 'fast-window-registered-apps'),
+        safeId,
+      ),
       singleInstanceFileName,
     );
   }
@@ -162,17 +189,22 @@ class LaunchConfig {
   }
 
   static LaunchConfig loadFileFromDir(String dir) {
-    final file = File(_join(dir, launchConfigFileName));
+    final file = File(joinPath(dir, launchConfigFileName));
     if (!file.existsSync()) {
       return const LaunchConfig.empty();
     }
-    final raw = file.readAsStringSync();
+    final String raw;
+    try {
+      raw = file.readAsStringSync();
+    } on FileSystemException catch (error) {
+      throw FormatException('读取 $launchConfigFileName 失败: ${error.message}');
+    }
     return parseJson(raw);
   }
 
-  static LaunchConfig parseJson(String raw) {
+  static LaunchConfig parseJson(String raw, {bool? isWindows}) {
     final clean = raw.startsWith('\uFEFF') ? raw.substring(1) : raw;
-    final dynamic decoded;
+    final Object? decoded;
     try {
       decoded = jsonDecode(clean);
     } catch (error) {
@@ -187,22 +219,24 @@ class LaunchConfig {
       }
     }
     _ResolvedOverride<String>? instance;
-    if (decoded['instance'] != null) {
-      if (decoded['instance'] is! String) {
+    final rawInstance = decoded['instance'];
+    if (rawInstance != null) {
+      if (rawInstance is! String) {
         throw const FormatException('instance 必须是字符串');
       }
       instance = _ResolvedOverride(
-        _validateInstance(decoded['instance'] as String, 'instance'),
+        _validateInstance(rawInstance, 'instance'),
         LaunchOverrideSource.launchFile,
       );
     }
     _ResolvedOverride<String>? dataDir;
-    if (decoded['dataDir'] != null) {
-      if (decoded['dataDir'] is! String) {
+    final rawDataDir = decoded['dataDir'];
+    if (rawDataDir != null) {
+      if (rawDataDir is! String) {
         throw const FormatException('dataDir 必须是字符串');
       }
       dataDir = _ResolvedOverride(
-        _validateDataDir(decoded['dataDir'] as String, 'dataDir'),
+        _validateDataDir(rawDataDir, 'dataDir', isWindows: isWindows),
         LaunchOverrideSource.launchFile,
       );
     }
@@ -233,19 +267,31 @@ class LaunchConfig {
     while (i < cliArgs.length) {
       final token = cliArgs[i];
       if (token.startsWith('--instance=')) {
-        cliInst = _validateInstance(token.substring('--instance='.length), '--instance');
+        cliInst = _validateInstance(
+          token.substring('--instance='.length),
+          '--instance',
+        );
       } else if (token == '--instance') {
-        cliInst = _validateInstance(_nextValue(cliArgs, ++i, '--instance'), '--instance');
+        cliInst = _validateInstance(
+          _nextValue(cliArgs, ++i, '--instance'),
+          '--instance',
+        );
       } else if (token.startsWith('--data-dir=')) {
-        cliDir = _validateDataDir(token.substring('--data-dir='.length), '--data-dir');
+        cliDir = _validateDataDir(
+          token.substring('--data-dir='.length),
+          '--data-dir',
+        );
       } else if (token == '--data-dir') {
-        cliDir = _validateDataDir(_nextValue(cliArgs, ++i, '--data-dir'), '--data-dir');
+        cliDir = _validateDataDir(
+          _nextValue(cliArgs, ++i, '--data-dir'),
+          '--data-dir',
+        );
       }
       i++;
     }
 
     return LaunchConfig._(
-      exeDir: _trimTrailingSeparator(exeDir),
+      exeDir: normalizeDirPath(exeDir),
       instance: _pick(cliInst, envInst, fileConfig._instance),
       dataDir: _pick(cliDir, envDir, fileConfig._dataDir),
     );
@@ -271,45 +317,27 @@ class LaunchConfig {
   static String _validateInstance(String raw, String label) {
     final trimmed = raw.trim();
     if (!_validInstancePattern.hasMatch(trimmed)) {
-      throw FormatException(
-        '$label "$raw" 不合法：只能以字母或数字开头，且仅允许字母、数字、点、下划线、连字符',
-      );
+      throw FormatException('$label "$raw" 不合法：只能以字母或数字开头，且仅允许字母、数字、点、下划线、连字符');
     }
     return trimmed;
   }
 
-  static String _validateDataDir(String raw, String label) {
+  static String _validateDataDir(String raw, String label, {bool? isWindows}) {
     final trimmed = raw.trim();
-    if (trimmed.isEmpty || !_isAbsolutePath(trimmed)) {
+    if (trimmed.isEmpty ||
+        !isAbsolutePathForPlatform(trimmed, isWindows: isWindows)) {
       throw FormatException('$label "$raw" 必须是绝对路径');
     }
-    return _trimTrailingSeparator(trimmed);
+    return normalizeDirPath(trimmed);
   }
 
   static bool isAbsolutePathForPlatform(String path, {bool? isWindows}) {
     final windows = isWindows ?? Platform.isWindows;
     if (windows) {
-      return _windowsAbsPathPattern.hasMatch(path) || _windowsUncPathPattern.hasMatch(path);
+      return _windowsAbsPathPattern.hasMatch(path) ||
+          _windowsUncPathPattern.hasMatch(path);
     }
     return path.startsWith('/');
-  }
-
-  static bool _isAbsolutePath(String path) => isAbsolutePathForPlatform(path);
-
-  static String _trimTrailingSeparator(String path) {
-    var out = path;
-    while (out.length > 3 && (out.endsWith(r'\') || out.endsWith('/'))) {
-      out = out.substring(0, out.length - 1);
-    }
-    return out;
-  }
-
-  static String _join(String parent, String child) {
-    final sep = Platform.pathSeparator;
-    if (parent.endsWith(r'\') || parent.endsWith('/')) {
-      return '$parent$child';
-    }
-    return '$parent$sep$child';
   }
 
   static String _safePathSegment(String input) {

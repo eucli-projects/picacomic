@@ -86,6 +86,10 @@
         {
           "from": "images/app_icon.png",
           "to": "images/app_icon.png"
+        },
+        {
+          "from": "LICENSE",
+          "to": "LICENSE"
         }
       ]
     },
@@ -175,6 +179,10 @@
         {
           "from": "images/app_icon.png",
           "to": "images/app_icon.png"
+        },
+        {
+          "from": "LICENSE",
+          "to": "LICENSE"
         }
       ]
     }

@@ -5,6 +5,9 @@
 
 #include <algorithm>
 #include <cwchar>
+#include <cwctype>
+#include <limits>
+#include <string>
 #include <vector>
 
 #include "resource.h"
@@ -17,16 +20,33 @@ constexpr UINT kTrayIconId = 1;
 constexpr UINT kMenuIdShow = 1001;
 constexpr UINT kMenuIdQuit = 1002;
 constexpr int kOffscreenCoord = -10000;
+constexpr int kMaxOwnerChainDepth = 32;
+
+std::optional<std::wstring> TryUtf8ToWide(const std::string& utf8) {
+  if (utf8.empty()) return std::wstring();
+  if (utf8.find('\0') != std::string::npos) return std::nullopt;
+  if (utf8.size() > static_cast<size_t>((std::numeric_limits<int>::max)())) {
+    return std::nullopt;
+  }
+  const int size = static_cast<int>(utf8.size());
+  const int needed = ::MultiByteToWideChar(
+      CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(), size, nullptr, 0);
+  if (needed <= 0) return std::nullopt;
+  std::wstring wide(static_cast<size_t>(needed), L'\0');
+  const int converted = ::MultiByteToWideChar(
+      CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(), size, wide.data(), needed);
+  if (converted != needed) return std::nullopt;
+  return wide;
+}
 
 std::wstring Utf8ToWide(const std::string& utf8) {
-  if (utf8.empty()) return std::wstring();
-  const int needed = MultiByteToWideChar(
-      CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
-  if (needed <= 0) return std::wstring();
-  std::wstring wide(static_cast<size_t>(needed), L'\0');
-  MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()),
-                      wide.data(), needed);
-  return wide;
+  return TryUtf8ToWide(utf8).value_or(std::wstring());
+}
+
+bool IsBlankWide(const std::wstring& value) {
+  return std::all_of(value.begin(), value.end(), [](wchar_t ch) {
+    return std::iswspace(ch) != 0;
+  });
 }
 
 const flutter::EncodableMap* AsMap(const flutter::EncodableValue* value) {
@@ -101,13 +121,13 @@ BOOL CALLBACK EnumMonitorProc(HMONITOR monitor, HDC, LPRECT, LPARAM data) {
   MONITORINFO info = {};
   info.cbSize = sizeof(info);
   if (::GetMonitorInfoW(monitor, &info)) {
-    const int width = info.rcMonitor.right - info.rcMonitor.left;
-    const int height = info.rcMonitor.bottom - info.rcMonitor.top;
+    const int width = info.rcWork.right - info.rcWork.left;
+    const int height = info.rcWork.bottom - info.rcWork.top;
     if (width > 0 && height > 0) {
       entries->push_back(MonitorEntry{
           (info.dwFlags & MONITORINFOF_PRIMARY) != 0,
-          info.rcMonitor.left,
-          info.rcMonitor.top,
+          info.rcWork.left,
+          info.rcWork.top,
           width,
           height,
       });
@@ -133,8 +153,46 @@ FwShellBridge::FwShellBridge(HWND hwnd, flutter::BinaryMessenger* messenger)
 FwShellBridge::~FwShellBridge() {
   *alive_ = false;
   RemoveTray();
+  ReleaseTaskbarList();
   if (channel_) {
     channel_->SetMethodCallHandler(nullptr);
+  }
+}
+
+bool FwShellBridge::EnsureTaskbarList() {
+  if (taskbar_list_ != nullptr) {
+    return true;
+  }
+  ITaskbarList* raw = nullptr;
+  const HRESULT hr = ::CoCreateInstance(CLSID_TaskbarList, nullptr,
+                                        CLSCTX_INPROC_SERVER,
+                                        IID_PPV_ARGS(&raw));
+  if (FAILED(hr) || raw == nullptr) {
+    return false;
+  }
+  if (FAILED(raw->HrInit())) {
+    raw->Release();
+    return false;
+  }
+  taskbar_list_ = raw;
+  return true;
+}
+
+void FwShellBridge::ReleaseTaskbarList() {
+  if (taskbar_list_ != nullptr) {
+    taskbar_list_->Release();
+    taskbar_list_ = nullptr;
+  }
+}
+
+void FwShellBridge::ApplyTaskbarVisibility() {
+  if (!EnsureTaskbarList()) {
+    return;
+  }
+  if (skip_taskbar_) {
+    taskbar_list_->DeleteTab(hwnd_);
+  } else {
+    taskbar_list_->AddTab(hwnd_);
   }
 }
 
@@ -153,6 +211,38 @@ void FwShellBridge::HandleMethodCall(
     return;
   }
 
+  if (method == "setWebView2UserDataFolder") {
+    const auto* map = AsMap(call.arguments());
+    if (!map) {
+      result->Error("INVALID_ARGS", "Missing WebView2 folder arguments map");
+      return;
+    }
+    const auto dir = ReadStringField(*map, "path");
+    if (!dir.has_value() || dir->empty() ||
+        dir->find('\0') != std::string::npos) {
+      result->Error("INVALID_ARGS",
+                    "Invalid or empty WebView2 user data path");
+      return;
+    }
+    const auto wide = TryUtf8ToWide(*dir);
+    if (!wide.has_value() || wide->empty() || IsBlankWide(*wide)) {
+      result->Error("INVALID_ARGS",
+                    "Invalid UTF-8 or blank WebView2 user data path");
+      return;
+    }
+    if (::SetEnvironmentVariableW(L"WEBVIEW2_USER_DATA_FOLDER",
+                                  wide->c_str()) == FALSE) {
+      const DWORD err = ::GetLastError();
+      result->Error(
+          "SET_ENV_FAILED",
+          "Failed to set WEBVIEW2_USER_DATA_FOLDER (Win32 error " +
+              std::to_string(err) + ")");
+      return;
+    }
+    result->Success();
+    return;
+  }
+
   if (method == "getPhysicalBounds") {
     RECT rc = {};
     if (!::GetWindowRect(hwnd_, &rc)) {
@@ -160,8 +250,10 @@ void FwShellBridge::HandleMethodCall(
       return;
     }
     flutter::EncodableMap map;
-    map[flutter::EncodableValue("x")] = flutter::EncodableValue(static_cast<int32_t>(rc.left));
-    map[flutter::EncodableValue("y")] = flutter::EncodableValue(static_cast<int32_t>(rc.top));
+    map[flutter::EncodableValue("x")] =
+        flutter::EncodableValue(static_cast<int32_t>(rc.left));
+    map[flutter::EncodableValue("y")] =
+        flutter::EncodableValue(static_cast<int32_t>(rc.top));
     map[flutter::EncodableValue("width")] =
         flutter::EncodableValue(static_cast<int32_t>(rc.right - rc.left));
     map[flutter::EncodableValue("height")] =
@@ -184,8 +276,33 @@ void FwShellBridge::HandleMethodCall(
       result->Error("INVALID_ARGS", "Incomplete bounds map");
       return;
     }
+    if (::IsZoomed(hwnd_) || ::IsIconic(hwnd_)) {
+      WINDOWPLACEMENT wp = {};
+      wp.length = sizeof(wp);
+      if (::GetWindowPlacement(hwnd_, &wp)) {
+        wp.rcNormalPosition.left = *x;
+        wp.rcNormalPosition.top = *y;
+        wp.rcNormalPosition.right = *x + *width;
+        wp.rcNormalPosition.bottom = *y + *height;
+        ::SetWindowPlacement(hwnd_, &wp);
+      }
+      result->Success();
+      return;
+    }
     ::SetWindowPos(hwnd_, nullptr, *x, *y, *width, *height,
                    SWP_NOZORDER | SWP_NOACTIVATE);
+    // Re-apply once if moving across mixed-DPI monitors triggered WM_DPICHANGED
+    // rescaling inside Win32Window::MessageHandler.
+    RECT actual = {};
+    if (::GetWindowRect(hwnd_, &actual)) {
+      const int actual_w = actual.right - actual.left;
+      const int actual_h = actual.bottom - actual.top;
+      if (actual.left != *x || actual.top != *y || actual_w != *width ||
+          actual_h != *height) {
+        ::SetWindowPos(hwnd_, nullptr, *x, *y, *width, *height,
+                       SWP_NOZORDER | SWP_NOACTIVATE);
+      }
+    }
     result->Success();
     return;
   }
@@ -201,8 +318,10 @@ void FwShellBridge::HandleMethodCall(
     flutter::EncodableList list;
     for (const auto& entry : entries) {
       flutter::EncodableMap item;
-      item[flutter::EncodableValue("x")] = flutter::EncodableValue(static_cast<int32_t>(entry.x));
-      item[flutter::EncodableValue("y")] = flutter::EncodableValue(static_cast<int32_t>(entry.y));
+      item[flutter::EncodableValue("x")] =
+          flutter::EncodableValue(static_cast<int32_t>(entry.x));
+      item[flutter::EncodableValue("y")] =
+          flutter::EncodableValue(static_cast<int32_t>(entry.y));
       item[flutter::EncodableValue("width")] =
           flutter::EncodableValue(static_cast<int32_t>(entry.width));
       item[flutter::EncodableValue("height")] =
@@ -235,6 +354,9 @@ void FwShellBridge::HandleMethodCall(
     } else {
       ::ShowWindow(hwnd_, SW_SHOW);
     }
+    if (skip_taskbar_) {
+      ApplyTaskbarVisibility();
+    }
     ::SetForegroundWindow(hwnd_);
     HWND child = ::GetWindow(hwnd_, GW_CHILD);
     ::SetFocus(child ? child : hwnd_);
@@ -258,16 +380,8 @@ void FwShellBridge::HandleMethodCall(
     if (const auto* map = AsMap(call.arguments())) {
       skip = ReadBoolField(*map, "value").value_or(false);
     }
-    LONG_PTR ex_style = ::GetWindowLongPtrW(hwnd_, GWL_EXSTYLE);
-    if (skip) {
-      ex_style = (ex_style | WS_EX_TOOLWINDOW) & ~WS_EX_APPWINDOW;
-    } else {
-      ex_style = (ex_style & ~WS_EX_TOOLWINDOW) | WS_EX_APPWINDOW;
-    }
-    ::SetWindowLongPtrW(hwnd_, GWL_EXSTYLE, ex_style);
-    ::SetWindowPos(hwnd_, nullptr, 0, 0, 0, 0,
-                   SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
-                       SWP_FRAMECHANGED);
+    skip_taskbar_ = skip;
+    ApplyTaskbarVisibility();
     result->Success();
     return;
   }
@@ -281,9 +395,23 @@ void FwShellBridge::HandleMethodCall(
     HWND fg = ::GetForegroundWindow();
     bool focused = (fg == hwnd_);
     if (!focused && fg != nullptr) {
-      DWORD fg_pid = 0;
-      ::GetWindowThreadProcessId(fg, &fg_pid);
-      focused = (fg_pid != 0 && fg_pid == ::GetCurrentProcessId());
+      if (::GetAncestor(fg, GA_ROOTOWNER) == hwnd_) {
+        focused = true;
+      } else {
+        HWND owner = ::GetWindow(fg, GW_OWNER);
+        for (int depth = 0; owner != nullptr && depth < kMaxOwnerChainDepth;
+             ++depth, owner = ::GetWindow(owner, GW_OWNER)) {
+          if (owner == hwnd_) {
+            focused = true;
+            break;
+          }
+        }
+      }
+      if (!focused) {
+        DWORD fg_pid = 0;
+        ::GetWindowThreadProcessId(fg, &fg_pid);
+        focused = (fg_pid != 0 && fg_pid == ::GetCurrentProcessId());
+      }
     }
     result->Success(flutter::EncodableValue(focused));
     return;
@@ -300,7 +428,7 @@ void FwShellBridge::HandleMethodCall(
   }
 
   if (method == "installTray") {
-    std::wstring tooltip = L"Pica Comic";
+    std::wstring tooltip = tooltip_;
     std::wstring show_label = show_label_;
     std::wstring quit_label = quit_label_;
     if (const auto* map = AsMap(call.arguments())) {
@@ -341,6 +469,7 @@ void FwShellBridge::InstallTray(const std::wstring& tooltip,
   tooltip_ = tooltip;
   show_label_ = show_label;
   quit_label_ = quit_label;
+  tray_desired_ = true;
 
   NOTIFYICONDATAW nid = {};
   nid.cbSize = sizeof(nid);
@@ -359,6 +488,7 @@ void FwShellBridge::InstallTray(const std::wstring& tooltip,
 }
 
 void FwShellBridge::RemoveTray() {
+  tray_desired_ = false;
   if (!tray_installed_) return;
   NOTIFYICONDATAW nid = {};
   nid.cbSize = sizeof(nid);
@@ -379,12 +509,12 @@ void FwShellBridge::ShowTrayContextMenu() {
   ::GetCursorPos(&pt);
   ::SetForegroundWindow(hwnd_);
   const UINT cmd = ::TrackPopupMenu(
-      menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
-      pt.x, pt.y, 0, hwnd_, nullptr);
-  ::PostMessageW(hwnd_, WM_NULL, 0, 0);
+      menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, pt.x, pt.y, 0,
+      hwnd_, nullptr);
   ::DestroyMenu(menu);
 
   if (!*alive) return;
+  ::PostMessageW(hwnd_, WM_NULL, 0, 0);
   if (cmd == kMenuIdShow && channel_) {
     channel_->InvokeMethod("onTrayShow", nullptr);
   } else if (cmd == kMenuIdQuit && channel_) {
@@ -399,7 +529,11 @@ std::optional<LRESULT> FwShellBridge::HandleWindowMessage(
     return 0;
   }
   if (taskbar_created_message_ != 0 && message == taskbar_created_message_) {
-    if (tray_installed_) {
+    ReleaseTaskbarList();
+    if (skip_taskbar_) {
+      ApplyTaskbarVisibility();
+    }
+    if (tray_desired_) {
       tray_installed_ = false;
       InstallTray(tooltip_, show_label_, quit_label_);
     }

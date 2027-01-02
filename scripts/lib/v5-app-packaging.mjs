@@ -4,6 +4,7 @@ import fssync from 'node:fs'
 import path from 'node:path'
 import process from 'node:process'
 import { spawn } from 'node:child_process'
+import { loadDevConfig } from './dev-config.mjs'
 import {
   DEFAULT_V5_APP_PROFILE,
   V5_APP_MANIFEST_FILE,
@@ -22,8 +23,6 @@ import { packZipDirectory } from './v5-app-zip.mjs'
 
 export { DEFAULT_V5_APP_PROFILE, isSafeId, loadAppConfig, normalizeRel, parseSemverStrict, readJson, rootDir }
 
-const DEV_LOCAL_CONFIG_PATH = path.join(rootDir, 'dev', 'dev.local.json')
-const DEFAULT_OUT_DIR = path.join(rootDir, '.tmp', 'dist-v5-apps')
 const V5_APP_ICON_MIME_BY_EXT = new Map([
   ['.png', 'image/png'],
   ['.svg', 'image/svg+xml'],
@@ -42,31 +41,128 @@ function uniqueTempSuffix() {
   return `${Date.now()}-${crypto.randomBytes(4).toString('hex')}`
 }
 
-function cmdQuote(value) {
-  const raw = String(value)
-  if (!raw) return '""'
-  if (!/[\s"^&|<>%]/.test(raw)) return raw
-  return `"${raw.replaceAll('%', '%%').replace(/["^]/g, match => `^${match}`)}"`
+const WIN_DIRECT_EXEC_EXTS = new Set(['.exe', '.com'])
+const WIN_BATCH_EXEC_EXTS = new Set(['.bat', '.cmd'])
+
+function isExistingFile(filePath) {
+  try {
+    return fssync.statSync(filePath).isFile()
+  } catch {
+    return false
+  }
 }
 
-function resolveSpawnSpec(command, args) {
-  if (process.platform === 'win32') {
-    const line = [command, ...args].map(cmdQuote).join(' ')
-    const commandLine = line.startsWith('"') ? `"${line}"` : line
-    return { command: process.env.ComSpec || 'cmd.exe', args: ['/d', '/s', '/c', commandLine] }
+function resolveWindowsExecutable(command, env = process.env) {
+  const raw = String(command || '').trim()
+  if (!raw) return null
+  const pathExtRaw = env.PATHEXT || env.PathExt || '.COM;.EXE;.BAT;.CMD'
+  const exts = pathExtRaw
+    .split(';')
+    .map(ext => ext.trim().toLowerCase())
+    .filter(Boolean)
+  const hasPathSep = raw.includes('/') || raw.includes('\\')
+  const existingExt = path.extname(raw).toLowerCase()
+
+  const probeCandidate = basePath => {
+    if (existingExt && isExistingFile(basePath)) {
+      return basePath
+    }
+    for (const ext of exts) {
+      const candidate = `${basePath}${ext}`
+      if (isExistingFile(candidate)) return candidate
+    }
+    return null
   }
-  return { command, args }
+
+  if (hasPathSep) {
+    return probeCandidate(path.resolve(raw))
+  }
+
+  const pathVar = env.PATH || env.Path || ''
+  for (const dir of pathVar.split(path.delimiter)) {
+    const cleaned = dir.trim().replace(/^"(.*)"$/, '$1')
+    if (!cleaned) continue
+    const match = probeCandidate(path.join(cleaned, raw))
+    if (match) return match
+  }
+  return null
+}
+
+function cmdQuoteCommand(command) {
+  const raw = String(command)
+  if (!raw) throw new Error('执行命令不能为空')
+  if (/[\r\n]/.test(raw)) throw new Error('执行命令不允许包含换行符')
+  if (raw.includes('\0')) throw new Error('执行命令不允许包含空字节')
+  if (raw.includes('"')) throw new Error('Windows 命令路径不允许包含双引号')
+  if (!/[\s&|<>^()%!;,=]/.test(raw)) return raw
+  return `"${raw.replaceAll('%', '"^%"')}"`
+}
+
+// 为 Windows `cmd.exe /d /v:off /s /c`（配合 windowsVerbatimArguments: true）构造无损参数转义：
+// 1. 拒绝换行符与空字节；
+// 2. 按 MSVC CommandLineToArgvW 规则转义内嵌双引号与引号前/尾部反斜杠；
+// 3. 用 `^` 逐一转义全部 cmd.exe 元字符（含 `%`、`!`、`"`、`&`、`|`、`<`、`>`、`^` 与空白）；
+//    当目标可能为 `.bat`/`.cmd`（`forBatch: true`）时，为外层 cmd.exe + 批处理 `%*` 二次解析
+//    做双轮转义（`^^^<meta>` 与 `^%`），杜绝 `%VAR%`、`!VAR!` 展开及二轮命令注入。
+export function cmdQuote(value, { forBatch = false } = {}) {
+  const raw = String(value)
+  if (/[\r\n]/.test(raw)) {
+    throw new Error('cmd.exe 参数不允许包含换行符')
+  }
+  if (raw.includes('\0')) {
+    throw new Error('cmd.exe 参数不允许包含空字节')
+  }
+  if (raw.length === 0) return forBatch ? '^^^"^^^"' : '^"^"'
+  const needsCrtQuote = /[\s"&|<>^()%!;,=]/.test(raw) || raw.endsWith('\\')
+  if (!needsCrtQuote) return raw
+  const crtEscaped = raw
+    .replace(/(\\*)"/g, (_, backslashes) => `${backslashes}${backslashes}\\"`)
+    .replace(/(\\+)$/, (_, backslashes) => `${backslashes}${backslashes}`)
+  const crtQuoted = `"${crtEscaped}"`
+  if (forBatch) {
+    return crtQuoted
+      .replace(/([()!^"<>&|;,=\s])/g, '^^^$1')
+      .replace(/%/g, '^%')
+  }
+  return crtQuoted.replace(/([()%!^"<>&|;,=\s])/g, '^$1')
+}
+
+export function resolveSpawnSpec(command, args, { platform = process.platform, env = process.env } = {}) {
+  const argList = args.map(String)
+  if (platform !== 'win32') {
+    return { command, args: argList, windowsVerbatimArguments: false }
+  }
+
+  const resolved = resolveWindowsExecutable(command, env)
+  const effectiveCommand = resolved || command
+  const effectiveExt = path.extname(effectiveCommand).toLowerCase()
+  if (WIN_DIRECT_EXEC_EXTS.has(effectiveExt)) {
+    return { command: effectiveCommand, args: argList, windowsVerbatimArguments: false }
+  }
+
+  const line = [cmdQuoteCommand(effectiveCommand), ...argList.map(arg => cmdQuote(arg, { forBatch: true }))].join(' ')
+  return {
+    command: env.ComSpec || env.COMSPEC || 'cmd.exe',
+    args: ['/d', '/v:off', '/s', '/c', `"${line}"`],
+    windowsVerbatimArguments: true,
+    isBatch: WIN_BATCH_EXEC_EXTS.has(effectiveExt),
+  }
 }
 
 // 构建子进程的 stdout 汇入父进程 stderr：命令行工具自身的 stdout 只留给回执 JSON。
 export function run(command, args, cwd, opts = {}) {
   return new Promise((resolve, reject) => {
-    const spec = resolveSpawnSpec(command, args)
+    const safeOpts = {}
+    if (opts.env !== undefined) safeOpts.env = opts.env
+    if (opts.windowsHide !== undefined) safeOpts.windowsHide = opts.windowsHide
+    if (opts.signal !== undefined) safeOpts.signal = opts.signal
+    const spec = resolveSpawnSpec(command, args, { env: safeOpts.env || process.env })
     const child = spawn(spec.command, spec.args, {
+      ...safeOpts,
       cwd,
       stdio: ['inherit', process.stderr, 'inherit'],
       shell: false,
-      ...opts,
+      windowsVerbatimArguments: spec.windowsVerbatimArguments,
     })
     child.on('error', reject)
     child.on('exit', code => {
@@ -86,29 +182,19 @@ export async function sha256FileHex(filePath) {
   })
 }
 
-function readDevOverrides() {
-  if (!fssync.existsSync(DEV_LOCAL_CONFIG_PATH)) return {}
-  try {
-    const parsed = JSON.parse(fssync.readFileSync(DEV_LOCAL_CONFIG_PATH, 'utf8'))
-    return parsed && typeof parsed === 'object' ? parsed : {}
-  } catch (error) {
-    throw new Error(`解析 dev/dev.local.json 失败: ${error.message}`)
-  }
-}
-
 export function resolvePackageOutDir(appDir = rootDir) {
-  const overrides = readDevOverrides()
-  if (typeof overrides.packageOutDir === 'string' && overrides.packageOutDir.trim()) {
-    return path.resolve(appDir, overrides.packageOutDir.trim())
+  const overrides = loadDevConfig(appDir)
+  if (overrides.packageOutDir) {
+    return path.resolve(appDir, overrides.packageOutDir)
   }
   return path.join(appDir, '.tmp', 'dist-v5-apps')
 }
 
 export function defaultV5AppStageDir(config, profile = DEFAULT_V5_APP_PROFILE) {
   const id = normalizeV5AppProfile(profile)
-  const overrides = readDevOverrides()
-  if (id === DEFAULT_V5_APP_PROFILE && typeof overrides.packageStageDir === 'string' && overrides.packageStageDir.trim()) {
-    return path.resolve(config.appDir, overrides.packageStageDir.trim())
+  const overrides = loadDevConfig(config.appDir)
+  if (id === DEFAULT_V5_APP_PROFILE && overrides.packageStageDir) {
+    return path.resolve(config.appDir, overrides.packageStageDir)
   }
   return path.join(config.appDir, getV5AppProfile(config, id).stageDir)
 }
@@ -204,7 +290,7 @@ async function rollbackOverlay(dstDir, backupDir, steps, createdDst) {
   return failures
 }
 
-// 事务性逐文件覆盖合并：仅覆盖本次包内文件，保留已有 user-data/、webview2/ 与 window-bounds.json。
+// 事务性逐文件覆盖合并：仅覆盖本次包内文件，保留已有 user-data/ 与 window-bounds.json。
 async function overlayDirFromTmp(srcDir, dstDir) {
   const parent = path.dirname(dstDir)
   const base = path.basename(dstDir)
@@ -370,7 +456,7 @@ export async function buildV5AppPackage(config, opts = {}) {
     throw new Error('v5 app 正式打包只允许 release profile')
   }
   const version = await loadV5AppVersion(config)
-  const outDir = String(opts.outDir || resolvePackageOutDir(config.appDir) || DEFAULT_OUT_DIR)
+  const outDir = String(opts.outDir || resolvePackageOutDir(config.appDir))
   const zipName = `${config.id}-${version}-windows.zip`
   const zipPath = path.join(outDir, zipName)
 

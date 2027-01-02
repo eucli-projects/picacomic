@@ -183,6 +183,9 @@ class MainPageState extends State<MainPage> {
   }
 
   void _checkUpdates() async {
+    if (!isUpstreamAutoUpdateEnabled()) {
+      return;
+    }
     var s = await SharedPreferences.getInstance();
     var lastCheck = s.getInt("lastCheckUpdate");
     if (lastCheck != null) {

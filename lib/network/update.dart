@@ -1,18 +1,39 @@
-import 'package:dio/dio.dart';
+import 'dart:io';
+
 import 'package:pica_comic/base.dart';
 import 'package:pica_comic/network/app_dio.dart';
 
 String? _updateInfo;
 
+/// 是否允许启用上游 GitHub Release 自动更新检查。
+///
+/// Windows FastWindow 便携版通过 FastWindow 渠道分发，严禁由上游安装包覆盖便携目录；
+/// 移动端与其他平台保持上游更新检查行为不变。
+bool isUpstreamAutoUpdateEnabled({bool? isWindowsOverride}) =>
+    !(isWindowsOverride ?? Platform.isWindows);
+
 Future<String> getLatestVersion() async {
-  var dio = logDio();
-  var res = await dio
-      .get("https://api.github.com/repos/Pacalini/PicaComic/releases/latest");
-  _updateInfo = res.data["body"];
-  return (res.data["tag_name"] as String).replaceFirst("v", "");
+  final dio = logDio();
+  final res = await dio.get<Map<String, dynamic>>(
+    "https://api.github.com/repos/Pacalini/PicaComic/releases/latest",
+  );
+  final data = res.data;
+  if (data == null) {
+    throw const FormatException('Empty GitHub release response');
+  }
+  final Object? rawBody = data["body"];
+  _updateInfo = rawBody is String ? rawBody : null;
+  final tagName = data["tag_name"];
+  if (tagName is! String) {
+    throw const FormatException('Missing release tag_name');
+  }
+  return tagName.replaceFirst("v", "");
 }
 
-Future<bool?> checkUpdate() async {
+Future<bool?> checkUpdate({bool? isWindowsOverride}) async {
+  if (!isUpstreamAutoUpdateEnabled(isWindowsOverride: isWindowsOverride)) {
+    return false;
+  }
   try {
     var version = appVersion;
     var res = await getLatestVersion();

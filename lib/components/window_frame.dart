@@ -5,7 +5,6 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:pica_comic/base.dart';
 import 'package:pica_comic/fast_window/fw_runtime.dart';
-import 'package:pica_comic/fast_window/override_badge.dart';
 import 'package:pica_comic/foundation/app.dart';
 import 'package:pica_comic/pages/accounts_page.dart';
 import 'package:pica_comic/pages/history_page.dart';
@@ -110,7 +109,6 @@ class WindowFrame extends StatelessWidget {
                             ).toAlign(Alignment.centerLeft).paddingLeft(4),
                           ),
                         ),
-                        const FwOverrideBadge(),
                         if (!App.isMacOS)
                           const WindowButtons()
                         else
