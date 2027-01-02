@@ -1,115 +1,185 @@
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
-import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:pica_comic/fast_window/fs_atomic.dart';
 import 'package:pica_comic/fast_window/portable_storage.dart';
-import 'package:shared_preferences_platform_interface/shared_preferences_platform_interface.dart';
-import 'package:shared_preferences_platform_interface/types.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
-  group('PortablePathProviderPlatform', () {
-    test('routes all paths including library inside user-data directory and creates them', () async {
-      final tmp = await Directory.systemTemp.createTemp('pica-portable-paths-');
-      addTearDown(() => tmp.delete(recursive: true));
+  group('Portable storage (legacy + SharedPreferencesAsync + path_provider)',
+      () {
+    late Directory tempDir;
 
-      final userDataDir = '${tmp.path}${Platform.pathSeparator}user-data';
-      final provider = PortablePathProviderPlatform(userDataDir);
+    setUp(() {
+      tempDir = Directory.systemTemp.createTempSync('fw_portable_storage_');
+    });
 
-      final support = await provider.getApplicationSupportPath();
-      final cache = await provider.getApplicationCachePath();
-      final temp = await provider.getTemporaryPath();
-      final docs = await provider.getApplicationDocumentsPath();
-      final downloads = await provider.getDownloadsPath();
-      final library = await provider.getLibraryPath();
-
-      expect(support, userDataDir);
-      expect(cache, '$userDataDir${Platform.pathSeparator}cache');
-      expect(temp, '$userDataDir${Platform.pathSeparator}temp');
-      expect(docs, '$userDataDir${Platform.pathSeparator}documents');
-      expect(downloads, '$userDataDir${Platform.pathSeparator}downloads');
-      expect(library, '$userDataDir${Platform.pathSeparator}library');
-
-      for (final dirPath in [support!, cache!, temp!, docs!, downloads!, library!]) {
-        expect(Directory(dirPath).existsSync(), isTrue);
+    tearDown(() {
+      if (tempDir.existsSync()) {
+        tempDir.deleteSync(recursive: true);
       }
-      expect(provider, isA<PathProviderPlatform>());
     });
 
-    test('installPortableStorage binds both platform singletons into target user-data dir', () async {
-      final tmp = await Directory.systemTemp.createTemp('pica-install-storage-');
-      final prevPathProvider = PathProviderPlatform.instance;
-      final prevPrefsStore = SharedPreferencesStorePlatform.instance;
-      addTearDown(() async {
-        PathProviderPlatform.instance = prevPathProvider;
-        SharedPreferencesStorePlatform.instance = prevPrefsStore;
-        await tmp.delete(recursive: true);
-      });
+    test(
+      'installPortableStorage routes path_provider, legacy SharedPreferences, and SharedPreferencesAsync into user-data/',
+      () async {
+        final userData =
+            '${joinPath(tempDir.path, 'user-data')}${Platform.pathSeparator}';
+        installPortableStorage(userData);
 
-      final userDataDir = '${tmp.path}${Platform.pathSeparator}user-data';
-      installPortableStorage(userDataDir);
-      expect(PathProviderPlatform.instance, isA<PortablePathProviderPlatform>());
-      expect(SharedPreferencesStorePlatform.instance, isA<PortableSharedPreferencesStore>());
-      expect(await PathProviderPlatform.instance.getApplicationSupportPath(), userDataDir);
-    });
-  });
+        final supportDir = await getApplicationSupportDirectory();
+        expect(supportDir.path, normalizeDirPath(userData));
 
-  group('PortableSharedPreferencesStore', () {
-    test('persists typed values, clears only flutter. prefix on clear(), and fails fast on corrupt JSON', () async {
-      final tmp = await Directory.systemTemp.createTemp('pica-portable-prefs-');
-      addTearDown(() => tmp.delete(recursive: true));
+        final asyncPrefs = SharedPreferencesAsync();
+        await asyncPrefs.setString('async.note', 'hello-async');
+        await asyncPrefs.setInt('async.count', 42);
+        await asyncPrefs.setDouble('async.ratio', 3.14);
+        await asyncPrefs.setBool('async.enabled', true);
+        await asyncPrefs.setStringList('async.tags', ['x', 'y']);
 
-      final userDataDir = '${tmp.path}${Platform.pathSeparator}user-data';
-      final store = PortableSharedPreferencesStore(userDataDir);
+        expect(await asyncPrefs.getString('async.note'), 'hello-async');
+        expect(await asyncPrefs.getInt('async.count'), 42);
+        expect(await asyncPrefs.getDouble('async.ratio'), 3.14);
+        expect(await asyncPrefs.getBool('async.enabled'), isTrue);
+        final tags = await asyncPrefs.getStringList('async.tags');
+        expect(tags, ['x', 'y']);
+        tags!.add('mutated');
+        expect(await asyncPrefs.getStringList('async.tags'), ['x', 'y']);
 
-      expect(await store.setValue('Bool', 'flutter.dark', true), isTrue);
-      expect(await store.setValue('Int', 'flutter.count', 42), isTrue);
-      expect(await store.setValue('Double', 'flutter.scale', 1.5), isTrue);
-      expect(await store.setValue('String', 'flutter.name', 'pica'), isTrue);
-      expect(
-        await store.setValue('StringList', 'flutter.tags', ['a', 'b']),
-        isTrue,
-      );
-      expect(await store.setValue('String', 'custom.other', 'keep'), isTrue);
+        expect(
+          await asyncPrefs.getKeys(allowList: {'async.note', 'async.count'}),
+          {'async.note', 'async.count'},
+        );
+        final subset = await asyncPrefs.getAll(allowList: {'async.note'});
+        expect(subset, {'async.note': 'hello-async'});
 
-      final prefsFile = File('$userDataDir${Platform.pathSeparator}shared_preferences.json');
-      expect(prefsFile.existsSync(), isTrue);
+        await asyncPrefs.clear(allowList: {'async.count'});
+        expect(await asyncPrefs.getInt('async.count'), isNull);
+        expect(await asyncPrefs.getString('async.note'), 'hello-async');
 
-      // Reload from disk in a brand-new store instance.
-      final reloaded = PortableSharedPreferencesStore(userDataDir);
-      final allFlutter = await reloaded.getAll();
-      expect(allFlutter['flutter.dark'], isTrue);
-      expect(allFlutter['flutter.count'], 42);
-      expect(allFlutter['flutter.scale'], 1.5);
-      expect(allFlutter['flutter.name'], 'pica');
-      expect(allFlutter['flutter.tags'], isA<List<String>>());
-      expect(allFlutter['flutter.tags'], ['a', 'b']);
-      expect(allFlutter.containsKey('custom.other'), isFalse);
+        installPortableStorage(userData);
+        final reloadedAsync = SharedPreferencesAsync();
+        expect(await reloadedAsync.getString('async.note'), 'hello-async');
+        expect(await reloadedAsync.getDouble('async.ratio'), 3.14);
 
-      // Filtered clear keeps non-matching keys.
-      await reloaded.clearWithParameters(
-        ClearParameters(
-          filter: PreferencesFilter(prefix: 'flutter.', allowList: {'flutter.count'}),
-        ),
-      );
-      final afterPartialClear = await reloaded.getAll();
-      expect(afterPartialClear.containsKey('flutter.count'), isFalse);
-      expect(afterPartialClear['flutter.name'], 'pica');
+        final entries = Directory(normalizeDirPath(userData)).listSync();
+        expect(entries.where((e) => e.path.endsWith('.tmp')), isEmpty);
+        expect(
+          resolveWebView2UserDataDir(Directory(userData)).existsSync(),
+          isTrue,
+        );
+      },
+    );
 
-      await reloaded.remove('flutter.name');
-      expect((await reloaded.getAll()).containsKey('flutter.name'), isFalse);
+    test(
+      'resolveWebView2UserDataDir resolves canonical <dataDir>/webview2 path cleanly',
+      () {
+        final plain = Directory(joinPath(tempDir.path, 'user-data'));
+        final withSlash = Directory('${plain.path}${Platform.pathSeparator}');
+        final expected = joinPath(plain.path, 'webview2');
 
-      // clear() only removes flutter.* keys and leaves custom.* intact.
-      await reloaded.clear();
-      expect(await reloaded.getAll(), isEmpty);
-      final customOnly = await reloaded.getAllWithParameters(
-        GetAllParameters(filter: PreferencesFilter(prefix: 'custom.')),
-      );
-      expect(customOnly['custom.other'], 'keep');
+        expect(resolveWebView2UserDataDir(plain).path, expected);
+        expect(resolveWebView2UserDataDir(withSlash).path, expected);
+      },
+    );
 
-      // Corrupt shared_preferences.json fails fast rather than silently swallowing corruption.
-      prefsFile.writeAsStringSync('{corrupt-json');
-      final corruptStore = PortableSharedPreferencesStore(userDataDir);
-      await expectLater(corruptStore.getAll(), throwsFormatException);
-    });
+    test(
+      'PortablePathProviderPlatform confines all 6 directories inside userDataDir',
+      () async {
+        final userData = joinPath(tempDir.path, 'user-data');
+        final provider = PortablePathProviderPlatform(userData);
+
+        final support = await provider.getApplicationSupportPath();
+        final cache = await provider.getApplicationCachePath();
+        final temp = await provider.getTemporaryPath();
+        final docs = await provider.getApplicationDocumentsPath();
+        final downloads = await provider.getDownloadsPath();
+        final library = await provider.getLibraryPath();
+
+        expect(support, userData);
+        for (final sub in [cache, temp, docs, downloads, library]) {
+          expect(sub, startsWith(userData));
+          expect(Directory(sub!).existsSync(), isTrue);
+        }
+      },
+    );
+
+    test(
+      'PortableSharedPreferencesStore handles types, prefix filtering, defensive copies, and clear()',
+      () async {
+        final userData = joinPath(tempDir.path, 'user-data');
+        final store1 = PortableSharedPreferencesStore(userData);
+
+        await store1.setValue('String', 'flutter.note', 'portable-value');
+        await store1.setValue('Int', 'flutter.num', 7);
+        await store1.setValue('Double', 'flutter.pi', 3.5);
+        await store1.setValue('Bool', 'flutter.flag', true);
+        await store1.setValue('StringList', 'flutter.tags', ['a', 'b']);
+        await store1.setValue('String', 'custom.keep', 'untouched');
+
+        final store2 = PortableSharedPreferencesStore(userData);
+        final all = await store2.getAll();
+        expect(all['flutter.note'], 'portable-value');
+        expect(all['flutter.num'], 7);
+        expect(all['flutter.pi'], 3.5);
+        expect(all['flutter.flag'], isTrue);
+        final list = all['flutter.tags'] as List<String>;
+        list.add('mutated');
+        expect((await store2.getAll())['flutter.tags'], ['a', 'b']);
+
+        // ignore: deprecated_member_use
+        final customOnly = await store2.getAllWithPrefix('custom.');
+        expect(customOnly, {'custom.keep': 'untouched'});
+
+        await store2.clear();
+        expect(await store2.getAll(), isEmpty);
+        // ignore: deprecated_member_use
+        expect(await store2.getAllWithPrefix('custom.'), {
+          'custom.keep': 'untouched',
+        });
+
+        // ignore: deprecated_member_use
+        await store2.clearWithPrefix('custom.');
+        // ignore: deprecated_member_use
+        expect(await store2.getAllWithPrefix('custom.'), isEmpty);
+      },
+    );
+
+    test(
+      'quarantines corrupted or non-object shared_preferences.json with backup and recovers cleanly',
+      () async {
+        for (final payload in ['{broken-json', '[1, 2, 3]']) {
+          final caseDir = Directory.systemTemp.createTempSync(
+            'fw_corrupt_prefs_',
+          );
+          addTearDown(() => caseDir.deleteSync(recursive: true));
+
+          final prefsFile = File(
+            joinPath(caseDir.path, PortableSharedPreferencesStore.fileName),
+          );
+          prefsFile.writeAsStringSync(payload);
+
+          final store = PortableSharedPreferencesStore(caseDir.path);
+          expect(await store.getAll(), isEmpty);
+
+          final backups = caseDir
+              .listSync()
+              .where(
+                (e) => e.path.contains('.corrupt.') && e.path.endsWith('.bak'),
+              )
+              .toList();
+          expect(backups, hasLength(1));
+
+          await store.setValue('String', 'flutter.recovered', 'ok');
+          expect(
+            (await PortableSharedPreferencesStore(
+              caseDir.path,
+            ).getAll())['flutter.recovered'],
+            'ok',
+          );
+        }
+      },
+    );
   });
 }

@@ -8,7 +8,7 @@ set(BINARY_NAME "pica_comic")
 
 # Explicitly opt in to modern CMake behaviors to avoid warnings with recent
 # versions of CMake.
-cmake_policy(SET CMP0063 NEW)
+cmake_policy(VERSION 3.14...3.25)
 
 # Define build configuration option.
 get_property(IS_MULTICONFIG GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
@@ -32,6 +32,11 @@ set(CMAKE_CXX_FLAGS_PROFILE "${CMAKE_CXX_FLAGS_RELEASE}")
 # Use Unicode for all projects.
 add_definitions(-DUNICODE -D_UNICODE)
 
+# MSVC 14.51+ turns <experimental/coroutine> into a hard error (STL1011).
+if(MSVC)
+  add_compile_definitions(_SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS)
+endif()
+
 # Compilation settings that should be applied to most targets.
 #
 # Be cautious about adding new options here, as plugins use this function by
@@ -53,10 +58,9 @@ add_subdirectory(${FLUTTER_MANAGED_DIR})
 # Application build; see runner/CMakeLists.txt.
 add_subdirectory("runner")
 
-# Pinned Windows plugins (local_auth_windows, flutter_inappwebview_windows, etc.)
-# still include <experimental/coroutine>, which triggers MSVC 14.52+ (VS 2026 /
-# GitHub windows-latest) STL1011 unless silenced before plugin targets are added.
-add_compile_definitions(_SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS)
+# jni is pulled transitively by Android plugins and unused on Windows;
+# disable host JDK probing so builds and Layer-3 CMake caches stay deterministic.
+set(CMAKE_DISABLE_FIND_PACKAGE_JNI TRUE)
 
 # Generated plugin build rules, which manage building the plugins and adding
 # them to the application.
@@ -92,6 +96,15 @@ if(PLUGIN_BUNDLED_LIBRARIES)
     COMPONENT Runtime)
 endif()
 
+# Copy the native assets provided by the build.dart from all packages,
+# excluding the flutter-test-only manifest (`native_assets.json`) so Release
+# outputs stay deterministic regardless of whether `flutter test` ran beforehand.
+set(NATIVE_ASSETS_DIR "${PROJECT_BUILD_DIR}native_assets/windows/")
+install(DIRECTORY "${NATIVE_ASSETS_DIR}"
+   DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
+   COMPONENT Runtime
+   PATTERN "native_assets.json" EXCLUDE)
+
 # Fully re-copy the assets directory on each build to avoid having stale files
 # from a previous install.
 set(FLUTTER_ASSET_DIR_NAME "flutter_assets")
@@ -106,23 +119,35 @@ install(FILES "${AOT_LIBRARY}" DESTINATION "${INSTALL_BUNDLE_DATA_DIR}"
   CONFIGURATIONS Profile;Release
   COMPONENT Runtime)
 
-# Shorten Visual Studio MSBuild tlog/state paths under build/windows/x64/ to prevent
-# Windows 260-char MAX_PATH failures (MSB3491) in nested multi-branch worktrees.
+# Unify Visual Studio MSBuild settings under build/windows/x64/:
+# 1. Isolate and shorten tlog/state paths to prevent parallel MSBuild TLog clashes
+#    and Windows 260-char MAX_PATH failures (MSB3491) in nested multi-branch worktrees.
+# 2. Force /FS and _SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS across all
+#    targets (including third-party plugins) to prevent parallel PDB lock failures
+#    and MSVC coroutine deprecation noise when sharing Windows native build caches.
 # Only rewrite when contents change so incremental MSBuild caches stay valid.
-set(_FW_DIR_BUILD_TARGETS [=[
+if(MSVC)
+  set(_FW_DIR_BUILD_TARGETS [=[
 <Project>
   <PropertyGroup>
-    <TLogLocation>$(IntDir)t\</TLogLocation>
+    <TLogLocation>$(IntDir)tlog\</TLogLocation>
     <LastBuildState>$(TLogLocation)s.lbs</LastBuildState>
     <LastBuildUnsuccessful>$(TLogLocation)u.lbu</LastBuildUnsuccessful>
   </PropertyGroup>
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <AdditionalOptions>%(AdditionalOptions) /FS</AdditionalOptions>
+      <PreprocessorDefinitions>%(PreprocessorDefinitions);_SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS</PreprocessorDefinitions>
+    </ClCompile>
+  </ItemDefinitionGroup>
 </Project>
 ]=])
-set(_FW_DIR_BUILD_TARGETS_PATH "${CMAKE_BINARY_DIR}/Directory.Build.targets")
-set(_FW_EXISTING_DIR_BUILD_TARGETS "")
-if(EXISTS "${_FW_DIR_BUILD_TARGETS_PATH}")
-  file(READ "${_FW_DIR_BUILD_TARGETS_PATH}" _FW_EXISTING_DIR_BUILD_TARGETS)
-endif()
-if(NOT _FW_EXISTING_DIR_BUILD_TARGETS STREQUAL _FW_DIR_BUILD_TARGETS)
-  file(WRITE "${_FW_DIR_BUILD_TARGETS_PATH}" "${_FW_DIR_BUILD_TARGETS}")
+  set(_FW_DIR_BUILD_TARGETS_PATH "${CMAKE_BINARY_DIR}/Directory.Build.targets")
+  set(_FW_EXISTING_DIR_BUILD_TARGETS "")
+  if(EXISTS "${_FW_DIR_BUILD_TARGETS_PATH}")
+    file(READ "${_FW_DIR_BUILD_TARGETS_PATH}" _FW_EXISTING_DIR_BUILD_TARGETS)
+  endif()
+  if(NOT _FW_EXISTING_DIR_BUILD_TARGETS STREQUAL _FW_DIR_BUILD_TARGETS)
+    file(WRITE "${_FW_DIR_BUILD_TARGETS_PATH}" "${_FW_DIR_BUILD_TARGETS}")
+  endif()
 endif()

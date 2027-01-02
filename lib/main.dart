@@ -10,6 +10,7 @@ import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:pica_comic/base.dart';
 import 'package:pica_comic/components/window_frame.dart';
 import 'package:pica_comic/fast_window/fw_runtime.dart';
+import 'package:pica_comic/fast_window/override_overlay.dart';
 import 'package:pica_comic/foundation/app.dart';
 import 'package:pica_comic/foundation/app_page_route.dart';
 import 'package:pica_comic/foundation/log.dart';
@@ -40,8 +41,14 @@ void main(List<String> args) {
         if (!shouldContinue) {
           exit(0);
         }
+      } on FormatException catch (error) {
+        await FwDesktopRuntime.current?.disposeAll();
+        stderr.writeln('[picacomic] 启动配置非法，拒绝启动: ${error.message}');
+        await stderr.flush();
+        exit(2);
       } catch (error) {
-        stderr.writeln('[picacomic] 启动配置非法，拒绝启动: $error');
+        await FwDesktopRuntime.current?.disposeAll();
+        stderr.writeln('[picacomic] 桌面运行时初始化失败: $error');
         await stderr.flush();
         exit(1);
       }
@@ -65,7 +72,14 @@ void main(List<String> args) {
     setNetworkProxy();
     runApp(const MyApp());
     if (App.isWindows) {
-      await FwDesktopRuntime.current!.attachWindow();
+      try {
+        await FwDesktopRuntime.current!.attachWindow();
+      } catch (error) {
+        await FwDesktopRuntime.current?.disposeAll();
+        stderr.writeln('[picacomic] 桌面窗口附着失败: $error');
+        await stderr.flush();
+        exit(1);
+      }
     } else if (App.isDesktop) {
       await windowManager.ensureInitialized();
       windowManager.waitUntilReadyToShow().then((_) async {
@@ -278,6 +292,9 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
                 },
                 child: WindowFrame(widget),
               );
+            }
+            if (App.isWindows) {
+              widget = FwOverrideOverlay(child: widget);
             }
             return _SystemUiProvider(widget);
           }

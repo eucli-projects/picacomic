@@ -1,23 +1,53 @@
 #include <flutter/dart_project.h>
 #include <flutter/flutter_view_controller.h>
 #include <windows.h>
+
 #include "flutter_window.h"
 #include "utils.h"
 
+namespace {
+
+class ScopedComInitializer {
+ public:
+  explicit ScopedComInitializer(DWORD coinit)
+      : hr_(::CoInitializeEx(nullptr, coinit)) {}
+
+  ~ScopedComInitializer() {
+    if (SUCCEEDED(hr_)) {
+      ::CoUninitialize();
+    }
+  }
+
+  ScopedComInitializer(const ScopedComInitializer&) = delete;
+  ScopedComInitializer& operator=(const ScopedComInitializer&) = delete;
+
+  bool ok() const { return SUCCEEDED(hr_); }
+
+ private:
+  HRESULT hr_;
+};
+
+}  // namespace
+
 int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
                       _In_ wchar_t *command_line, _In_ int show_command) {
-  // 清除父进程可能继承的 WEBVIEW2_USER_DATA_FOLDER，防止污染窗口级数据目录绑定。
-  ::SetEnvironmentVariableW(L"WEBVIEW2_USER_DATA_FOLDER", nullptr);
-
   // Attach to console when present (e.g., 'flutter run') or create a
   // new console when running with a debugger.
   if (!::AttachConsole(ATTACH_PARENT_PROCESS) && ::IsDebuggerPresent()) {
     CreateAndAttachConsole();
   }
 
-  // Initialize COM, so that it is available for use in the library and/or
-  // plugins.
-  ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+  // Clear any inherited WEBVIEW2_USER_DATA_FOLDER before Dart runs so poisoned
+  // host environment variables can never leak into portable WebView2 storage.
+  ::SetEnvironmentVariableW(L"WEBVIEW2_USER_DATA_FOLDER", nullptr);
+
+  // Initialize COM via RAII guard declared before FlutterWindow so
+  // ::CoUninitialize() always runs after window/plugin destruction, including
+  // when window.Create(...) fails.
+  ScopedComInitializer com(COINIT_APARTMENTTHREADED);
+  if (!com.ok()) {
+    return EXIT_FAILURE;
+  }
 
   flutter::DartProject project(L"data");
 
@@ -40,6 +70,5 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
     ::DispatchMessage(&msg);
   }
 
-  ::CoUninitialize();
   return EXIT_SUCCESS;
 }

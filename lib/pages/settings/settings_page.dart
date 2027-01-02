@@ -468,22 +468,33 @@ class _SettingsPageState extends State<SettingsPage> implements PopEntry{
           trailing: const Icon(Icons.arrow_right),
           onTap: () => context.to(() => const LogsPage()),
         ),
-        ListTile(
-          title: Text("更新".tl),
-        ),
-        ListTile(
-          leading: const Icon(Icons.update),
-          title: Text("检查更新".tl),
-          subtitle: Text("${"当前:".tl} $appVersion"),
-          onTap: () {
-            findUpdate(context);
-          },
-        ),
-        SwitchSetting(
-          title: "启动时检查更新".tl,
-          settingsIndex: 2,
-          icon: const Icon(Icons.security_update),
-        ),
+        if (isUpstreamAutoUpdateEnabled()) ...[
+          ListTile(
+            title: Text("更新".tl),
+          ),
+          ListTile(
+            leading: const Icon(Icons.update),
+            title: Text("检查更新".tl),
+            subtitle: Text("${"当前:".tl} $appVersion"),
+            onTap: () {
+              findUpdate(context);
+            },
+          ),
+          SwitchSetting(
+            title: "启动时检查更新".tl,
+            settingsIndex: 2,
+            icon: const Icon(Icons.security_update),
+          ),
+        ] else ...[
+          ListTile(
+            title: Text("版本".tl),
+          ),
+          ListTile(
+            leading: const Icon(Icons.info_outline),
+            title: Text("${"当前:".tl} $appVersion"),
+            subtitle: const Text("Windows 便携版已禁用上游自动更新，请通过 FastWindow 渠道更新"),
+          ),
+        ],
         ListTile(
           title: Text("数据".tl),
         ),

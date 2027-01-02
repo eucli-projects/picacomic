@@ -2,7 +2,7 @@
 
 # launch：启动配置与多实例自隔离参数
 
-让多个 `pica_comic.exe` 实例在同一台机器上互不踩踏地并行运行。所有非默认覆写都会在应用顶栏以可点击徽章显式标明取值、来源与真实默认 `user-data/` 目录。
+让多个 `pica_comic.exe` 实例在同一台 Windows 机器上互不踩踏地并行运行。所有非默认覆写都会在应用界面右下角以可点击浮标显式标明取值、来源与真实默认 `user-data/` 目录。
 
 ## 文件
 
@@ -14,6 +14,6 @@
 | 能力 | CLI 参数 | 环境变量 | `launch.local.json` 键 | 默认值 / 说明 |
 | --- | --- | --- | --- | --- |
 | 实例名 | `--instance <name>` | `PICACOMIC_INSTANCE` | `instance` | 无；指定后区分桌面标识与独立托盘 |
-| 实例根目录 | `--data-dir <abs-path>` | `PICACOMIC_DATA_DIR` | `dataDir` | 程序本体所在目录（扁平便携布局）；指定后 `user-data/`、`webview2/`、`window-bounds.json` 与 `single-instance.json` 全部收口于此目录内 |
+| 实例根目录 | `--data-dir <abs-path>` | `PICACOMIC_DATA_DIR` | `dataDir` | 程序本体所在目录（扁平便携布局）；指定后 `user-data/`（含 `user-data/webview2/`）、`window-bounds.json` 与 `single-instance.json` 全部收口于此目录内 |
 
 任何显式传入的非法值（如相对路径、非法实例名、未知 JSON 字段）都会在启动早期直接报错退出，绝不静默回退读写默认目录。

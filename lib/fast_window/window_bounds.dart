@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
 
+import 'fs_atomic.dart';
 import 'fw_args.dart';
 
 const int kHiddenPositionThreshold = -9000;
@@ -64,7 +65,8 @@ class PersistedWindowBounds {
   final int height;
   final bool maximized;
 
-  WindowBounds get windowBounds => WindowBounds(x: x, y: y, width: width, height: height);
+  WindowBounds get windowBounds =>
+      WindowBounds(x: x, y: y, width: width, height: height);
 
   Map<String, dynamic> toJson() => {
         'x': x,
@@ -162,13 +164,36 @@ StartupBoundsPlan resolveStartupBounds({
     );
   }
 
-  final sanitized = persisted == null ? null : _sanitizeForMonitors(persisted, monitors);
+  final sanitized =
+      persisted == null ? null : _sanitizeForMonitors(persisted, monitors);
   return StartupBoundsPlan(
     x: hasExtPos ? args.x : sanitized?.x,
     y: hasExtPos ? args.y : sanitized?.y,
     width: hasExtSize ? args.width : sanitized?.width,
     height: hasExtSize ? args.height : sanitized?.height,
     maximize: !hasExtPos && !hasExtSize && (sanitized?.maximized ?? false),
+  );
+}
+
+WindowBounds clampWindowBoundsToMonitors(
+  WindowBounds bounds,
+  List<MonitorRect> monitors,
+) {
+  final sanitized = _sanitizeForMonitors(
+    PersistedWindowBounds(
+      x: bounds.x,
+      y: bounds.y,
+      width: bounds.width,
+      height: bounds.height,
+      maximized: false,
+    ),
+    monitors,
+  );
+  return WindowBounds(
+    x: sanitized.x,
+    y: sanitized.y,
+    width: sanitized.width,
+    height: sanitized.height,
   );
 }
 
@@ -188,14 +213,23 @@ PersistedWindowBounds _sanitizeForMonitors(
     );
   }
 
-  final target = _bestOverlappingMonitor(bounds.x, bounds.y, width, height, monitors);
+  final target = _bestOverlappingMonitor(
+    bounds.x,
+    bounds.y,
+    width,
+    height,
+    monitors,
+  );
   if (target != null) {
     width = math.min(width, math.max(target.width, kMinWindowWidth));
     height = math.min(height, math.max(target.height, kMinWindowHeight));
     final minX = target.x + kMinVisibleOverlapWidth - width;
     final maxX = target.x + target.width - kMinVisibleOverlapWidth;
     final x = minX <= maxX ? bounds.x.clamp(minX, maxX) : target.x;
-    final maxY = math.max(target.y, target.y + target.height - kMinVisibleOverlapHeight);
+    final maxY = math.max(
+      target.y,
+      target.y + target.height - kMinVisibleOverlapHeight,
+    );
     final y = bounds.y.clamp(target.y, maxY);
     return PersistedWindowBounds(
       x: x,
@@ -235,9 +269,12 @@ MonitorRect? _bestOverlappingMonitor(
   for (final monitor in monitors) {
     final monRight = monitor.x + monitor.width;
     final monBottom = monitor.y + monitor.height;
-    final int overlapW = math.min<int>(winRight, monRight) - math.max<int>(x, monitor.x);
-    final int overlapH = math.min<int>(winBottom, monBottom) - math.max<int>(y, monitor.y);
-    if (overlapW >= kMinVisibleOverlapWidth && overlapH >= kMinVisibleOverlapHeight) {
+    final int overlapW =
+        math.min<int>(winRight, monRight) - math.max<int>(x, monitor.x);
+    final int overlapH =
+        math.min<int>(winBottom, monBottom) - math.max<int>(y, monitor.y);
+    if (overlapW >= kMinVisibleOverlapWidth &&
+        overlapH >= kMinVisibleOverlapHeight) {
       final int area = overlapW * overlapH;
       if (area > bestArea) {
         bestArea = area;
@@ -252,17 +289,18 @@ PersistedWindowBounds? loadPersistedBoundsSync(String filePath) {
   final file = File(filePath);
   if (!file.existsSync()) return null;
   try {
-    return PersistedWindowBounds.tryFromJson(jsonDecode(file.readAsStringSync()));
-  } catch (_) {
+    return PersistedWindowBounds.tryFromJson(
+      jsonDecode(file.readAsStringSync()),
+    );
+  } on FormatException {
+    return null;
+  } on FileSystemException {
     return null;
   }
 }
 
 void savePersistedBoundsSync(String filePath, PersistedWindowBounds bounds) {
-  final file = File(filePath);
-  file.parent.createSync(recursive: true);
-  final payload = '${const JsonEncoder.withIndent('  ').convert(bounds.toJson())}\n';
-  final tmp = File('${file.path}.$pid.tmp');
-  tmp.writeAsStringSync(payload, flush: true);
-  tmp.renameSync(file.path);
+  final payload =
+      '${const JsonEncoder.withIndent('  ').convert(bounds.toJson())}\n';
+  writeFileAtomicSync(File(filePath), payload);
 }

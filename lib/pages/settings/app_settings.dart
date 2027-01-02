@@ -1,6 +1,10 @@
 part of pica_settings;
 
 void findUpdate(BuildContext context) {
+  if (!isUpstreamAutoUpdateEnabled()) {
+    context.showMessage(message: "Windows 便携版已禁用上游自动更新，请通过 FastWindow 渠道更新".tl);
+    return;
+  }
   context.showMessage(message: "正在检查更新".tl);
   checkUpdate().then((b) {
     if (!context.mounted) return;

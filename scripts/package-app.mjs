@@ -2,16 +2,26 @@ import process from 'node:process'
 import { buildV5AppPackage, loadAppConfig } from './lib/v5-app-packaging.mjs'
 import { assertVersionConsistency } from './lib/v5-app-versioning.mjs'
 
+function readValue(argv, index, flag) {
+  const value = argv[index + 1]
+  if (value === undefined || value.startsWith('-') || !value.trim()) {
+    throw new Error(`参数 ${flag} 缺少取值`)
+  }
+  return value.trim()
+}
+
 function parseArgs(argv) {
   const out = { noBuild: false, outDir: '', stageDir: '' }
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]
     if (arg === '--no-build') {
       out.noBuild = true
-    } else if (arg === '--out-dir' && i + 1 < argv.length) {
-      out.outDir = String(argv[++i] || '').trim()
-    } else if (arg === '--stage-dir' && i + 1 < argv.length) {
-      out.stageDir = String(argv[++i] || '').trim()
+    } else if (arg === '--out-dir') {
+      out.outDir = readValue(argv, i, arg)
+      i += 1
+    } else if (arg === '--stage-dir') {
+      out.stageDir = readValue(argv, i, arg)
+      i += 1
     } else {
       throw new Error(`未知参数: ${arg}`)
     }

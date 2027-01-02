@@ -4,14 +4,18 @@
 #include <flutter/binary_messenger.h>
 #include <flutter/encodable_value.h>
 #include <flutter/method_channel.h>
+#include <shobjidl.h>
 #include <windows.h>
 
 #include <memory>
 #include <optional>
 #include <string>
 
-// FastWindow Win32 原生壳桥接：
-// 负责 stdout 管道直写、独立启动模式系统托盘、物理像素窗口控制与多显示器查询。
+// FastWindow Win32 native shell bridge:
+// handles raw stdout pipe output, standalone tray icon, COM ITaskbarList
+// taskbar visibility (preserving standard titlebar & Alt+Tab), mixed-DPI safe
+// physical pixel bounds, multi-monitor work-area queries, and safe async
+// teardown.
 class FwShellBridge {
  public:
   FwShellBridge(HWND hwnd, flutter::BinaryMessenger* messenger);
@@ -20,7 +24,6 @@ class FwShellBridge {
   FwShellBridge(const FwShellBridge&) = delete;
   FwShellBridge& operator=(const FwShellBridge&) = delete;
 
-  // 在 FlutterWindow::MessageHandler 中调用以拦截自定义托盘消息。
   std::optional<LRESULT> HandleWindowMessage(HWND hwnd, UINT message,
                                              WPARAM wparam, LPARAM lparam);
 
@@ -34,11 +37,17 @@ class FwShellBridge {
   void InstallTray(const std::wstring& tooltip, const std::wstring& show_label,
                    const std::wstring& quit_label);
   void ShowTrayContextMenu();
+  bool EnsureTaskbarList();
+  void ReleaseTaskbarList();
+  void ApplyTaskbarVisibility();
 
   HWND hwnd_;
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> channel_;
   std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
+  ITaskbarList* taskbar_list_ = nullptr;
   UINT taskbar_created_message_ = 0;
+  bool skip_taskbar_ = false;
+  bool tray_desired_ = false;
   bool tray_installed_ = false;
   std::wstring tooltip_ = L"Pica Comic";
   std::wstring show_label_ = L"\x663E\x793A\x7A97\x53E3";

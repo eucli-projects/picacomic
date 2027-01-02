@@ -3,9 +3,11 @@ import 'dart:ffi' as ffi;
 import 'dart:io';
 
 import 'control_server.dart';
+import 'fs_atomic.dart';
 import 'fw_args.dart';
 
-typedef _AllowSetForegroundWindowNative = ffi.Int32 Function(ffi.Uint32 dwProcessId);
+typedef _AllowSetForegroundWindowNative = ffi.Int32 Function(
+    ffi.Uint32 dwProcessId);
 typedef _AllowSetForegroundWindowDart = int Function(int dwProcessId);
 
 void _allowWindowsForegroundActivation(int targetPid) {
@@ -15,13 +17,12 @@ void _allowWindowsForegroundActivation(int targetPid) {
     final allowFn = user32.lookupFunction<_AllowSetForegroundWindowNative,
         _AllowSetForegroundWindowDart>('AllowSetForegroundWindow');
     allowFn(targetPid);
-  } catch (_) {
+  } on ArgumentError {
     // Best-effort Windows foreground grant; forwarding continues regardless.
   }
 }
 
 const String kSingleInstanceServerId = 'single-instance';
-const int kSingleInstanceMaxAgeMs = 12 * 60 * 60 * 1000;
 
 class _InstanceState {
   const _InstanceState({
@@ -54,7 +55,7 @@ class _InstanceState {
 
   static _InstanceState? tryParse(String raw) {
     try {
-      final decoded = jsonDecode(raw);
+      final Object? decoded = jsonDecode(raw);
       if (decoded is! Map<String, dynamic>) return null;
       final appId = decoded['appId'];
       final desktopIdentifier = decoded['desktopIdentifier'];
@@ -81,13 +82,16 @@ class _InstanceState {
         pidValue: pidValue,
         updatedAt: updatedAt,
       );
-    } catch (_) {
+    } on FormatException {
       return null;
     }
   }
 }
 
 /// 按 `desktopIdentifier` 隔离的单实例保护与二次启动转发器。
+///
+/// 通过回环 TCP 实时探活与令牌鉴权判定主实例存活（不设短周期盲目过期阈值，避免托盘长驻误判），
+/// 并在清理状态文件前校验 `pid + token` 归属，防止并发或异常退出误删新主实例状态。
 class SingleInstanceManager {
   SingleInstanceManager({
     required this.appId,
@@ -99,6 +103,7 @@ class SingleInstanceManager {
   final String desktopIdentifier;
   final String stateFilePath;
   FwControlServer? _server;
+  String? _ownedToken;
 
   Future<bool> forwardToExisting(FwArgs args) async {
     final file = File(stateFilePath);
@@ -111,14 +116,14 @@ class SingleInstanceManager {
     }
     final state = _InstanceState.tryParse(raw);
     if (state == null || !_isValidState(state)) {
-      _removeStateFile();
+      _removeStateFileIfMatches(expectedToken: null);
       return false;
     }
     final action = _forwardedAction(args);
     if (action == 'show') {
       _allowWindowsForegroundActivation(state.pidValue);
     }
-    final ok = await postControlRequest(
+    final outcome = await postControlRequestDetailed(
       addr: state.addr,
       token: state.token,
       action: action,
@@ -126,27 +131,49 @@ class SingleInstanceManager {
       expectedAppId: appId,
       expectedServerId: kSingleInstanceServerId,
     );
-    if (!ok) {
-      _removeStateFile();
+    switch (outcome) {
+      case ControlPostOutcome.ok:
+        return true;
+      case ControlPostOutcome.rejectedByPrimary:
+        // 主实例存活且已通过令牌鉴权，仅参数/命令被拒绝：严禁删除活体状态或拉起重复实例。
+        return true;
+      case ControlPostOutcome.unreachable:
+        _removeStateFileIfMatches(expectedToken: state.token);
+        return false;
     }
-    return ok;
   }
 
-  Future<void> startPrimary({required FwControlActionHandler onAction}) async {
+  Future<void> startPrimary({
+    required FwControlActionHandler onAction,
+    List<FwCommandDescriptor> availableCommands = const [],
+    FwCommandValidator? commandValidator,
+  }) async {
     final server = await FwControlServer.start(
       appId: appId,
       serverId: kSingleInstanceServerId,
       tokenPrefix: '$appId-single',
       announceToStdout: false,
       stdoutWriter: (_) {},
+      availableCommands: availableCommands,
+      commandValidator: commandValidator,
       onAction: onAction,
     );
+    try {
+      _writeStateFile(server.endpoint);
+    } on Object {
+      await server.close();
+      rethrow;
+    }
     _server = server;
-    _writeStateFile(server.endpoint);
+    _ownedToken = server.endpoint.token;
   }
 
   Future<void> dispose() async {
-    _removeStateFile();
+    final token = _ownedToken;
+    _ownedToken = null;
+    if (token != null) {
+      _removeStateFileIfMatches(expectedToken: token, requireCurrentPid: true);
+    }
     final server = _server;
     _server = null;
     if (server != null) {
@@ -163,15 +190,12 @@ class SingleInstanceManager {
   }
 
   bool _isValidState(_InstanceState state) {
-    final nowMs = DateTime.now().millisecondsSinceEpoch;
-    final ageMs = nowMs - state.updatedAt;
     if (state.appId != appId ||
         state.desktopIdentifier != desktopIdentifier ||
         state.serverId != kSingleInstanceServerId ||
         state.token.trim().isEmpty ||
         state.pidValue <= 0 ||
-        state.updatedAt <= 0 ||
-        ageMs > kSingleInstanceMaxAgeMs) {
+        state.updatedAt <= 0) {
       return false;
     }
     return _isLoopbackAddr(state.addr);
@@ -182,12 +206,14 @@ class SingleInstanceManager {
     if (parts.length != 2) return false;
     final host = InternetAddress.tryParse(parts[0]);
     final port = int.tryParse(parts[1]);
-    return host != null && host.isLoopback && port != null && port > 0 && port <= 65535;
+    return host != null &&
+        host.isLoopback &&
+        port != null &&
+        port > 0 &&
+        port <= 65535;
   }
 
   void _writeStateFile(ControlEndpoint endpoint) {
-    final file = File(stateFilePath);
-    file.parent.createSync(recursive: true);
     final state = _InstanceState(
       appId: appId,
       desktopIdentifier: desktopIdentifier,
@@ -197,20 +223,32 @@ class SingleInstanceManager {
       pidValue: pid,
       updatedAt: DateTime.now().millisecondsSinceEpoch,
     );
-    final payload = '${const JsonEncoder.withIndent('  ').convert(state.toJson())}\n';
-    final tmp = File('${file.path}.$pid.tmp');
-    tmp.writeAsStringSync(payload, flush: true);
-    tmp.renameSync(file.path);
+    final payload =
+        '${const JsonEncoder.withIndent('  ').convert(state.toJson())}\n';
+    writeFileAtomicSync(File(stateFilePath), payload);
   }
 
-  void _removeStateFile() {
+  void _removeStateFileIfMatches({
+    required String? expectedToken,
+    bool requireCurrentPid = false,
+  }) {
     final file = File(stateFilePath);
-    if (file.existsSync()) {
+    if (!file.existsSync()) return;
+    if (expectedToken != null || requireCurrentPid) {
       try {
-        file.deleteSync();
-      } catch (_) {
-        // Ignore cleanup races during teardown.
+        final existing = _InstanceState.tryParse(file.readAsStringSync());
+        if (existing != null) {
+          if (expectedToken != null && existing.token != expectedToken) return;
+          if (requireCurrentPid && existing.pidValue != pid) return;
+        }
+      } on FileSystemException {
+        return;
       }
+    }
+    try {
+      file.deleteSync();
+    } on FileSystemException {
+      // Ignore cleanup races during teardown.
     }
   }
 }
