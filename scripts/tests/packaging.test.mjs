@@ -274,14 +274,44 @@ test('windows/CMakeLists.txt and windows/runner/* uphold v5-reference-app-flutte
   assert.match(targetsBlock[1], /_SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS/)
 
   const fwShellCpp = await fs.readFile(path.join(rootDir, 'windows', 'runner', 'fw_shell.cpp'), 'utf8')
-  assert.doesNotMatch(fwShellCpp, /WS_EX_TOOLWINDOW/, '禁止回退到 WS_EX_TOOLWINDOW 隐藏任务栏 hack')
+  assert.doesNotMatch(
+    fwShellCpp,
+    /SetWindowLong(?:Ptr)?[AW]?\([^;]*WS_EX_TOOLWINDOW/,
+    '禁止通过 SetWindowLong* 设置 WS_EX_TOOLWINDOW 隐藏任务栏 hack',
+  )
+  assert.doesNotMatch(
+    fwShellCpp,
+    /\|\s*WS_EX_TOOLWINDOW/,
+    '禁止按位或设置 WS_EX_TOOLWINDOW 隐藏任务栏 hack',
+  )
   assert.match(fwShellCpp, /CLSID_TaskbarList/)
   assert.match(fwShellCpp, /setWebView2UserDataFolder/)
   assert.match(fwShellCpp, /MB_ERR_INVALID_CHARS/)
   assert.match(fwShellCpp, /GA_ROOTOWNER/)
   assert.match(fwShellCpp, /GW_OWNER/)
-  assert.match(fwShellCpp, /info\.rcWork/)
-  assert.doesNotMatch(fwShellCpp, /info\.rcMonitor/, 'getMonitorRects 应使用工作区 info.rcWork')
+
+  const enumMonitorMatch = fwShellCpp.match(/BOOL CALLBACK EnumMonitorProc\([\s\S]*?\n\}/)
+  assert.ok(enumMonitorMatch, '应包含 EnumMonitorProc 回调')
+  assert.match(enumMonitorMatch[0], /info\.rcWork/, 'EnumMonitorProc 应使用工作区 info.rcWork')
+  assert.doesNotMatch(enumMonitorMatch[0], /info\.rcMonitor/, 'EnumMonitorProc 不得使用含任务栏的 info.rcMonitor')
+
+  const workspaceHelperMatch = fwShellCpp.match(/RECT ScreenRectToWorkspaceRect\([\s\S]*?\n\}/)
+  assert.ok(workspaceHelperMatch, '应包含 ScreenRectToWorkspaceRect 坐标转换辅助函数')
+  assert.match(workspaceHelperMatch[0], /GetWindowLongPtrW\(hwnd, GWL_EXSTYLE\) & WS_EX_TOOLWINDOW/)
+  assert.match(workspaceHelperMatch[0], /MonitorFromRect\(&screen_rect, MONITOR_DEFAULTTONEAREST\)/)
+  assert.match(workspaceHelperMatch[0], /info\.rcWork\.left - info\.rcMonitor\.left/)
+  assert.match(workspaceHelperMatch[0], /info\.rcWork\.top - info\.rcMonitor\.top/)
+  assert.match(workspaceHelperMatch[0], /OffsetRect\(&workspace,/)
+  assert.match(
+    fwShellCpp,
+    /wp\.rcNormalPosition = ScreenRectToWorkspaceRect\(hwnd_, screen_rect\);[\s\S]*?SetWindowPlacement\(hwnd_, &wp\)/,
+    'setPhysicalBounds 在最大化/最小化态写入 SetWindowPlacement 前必须转换为工作区坐标',
+  )
+
+  const flutterWindowCpp = await fs.readFile(path.join(rootDir, 'windows', 'runner', 'flutter_window.cpp'), 'utf8')
+  assert.match(flutterWindowCpp, /ReadColorArg/)
+  assert.match(flutterWindowCpp, /std::get_if<int64_t>/)
+  assert.match(flutterWindowCpp, /std::get_if<int32_t>/)
 
   const mainCpp = await fs.readFile(path.join(rootDir, 'windows', 'runner', 'main.cpp'), 'utf8')
   assert.match(mainCpp, /ScopedComInitializer/)

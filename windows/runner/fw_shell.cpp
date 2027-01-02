@@ -136,6 +136,26 @@ BOOL CALLBACK EnumMonitorProc(HMONITOR monitor, HDC, LPRECT, LPARAM data) {
   return TRUE;
 }
 
+RECT ScreenRectToWorkspaceRect(HWND hwnd, const RECT& screen_rect) {
+  if ((::GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) != 0) {
+    return screen_rect;
+  }
+  HMONITOR monitor = ::MonitorFromRect(&screen_rect, MONITOR_DEFAULTTONEAREST);
+  if (monitor == nullptr) {
+    return screen_rect;
+  }
+  MONITORINFO info = {};
+  info.cbSize = sizeof(info);
+  if (!::GetMonitorInfoW(monitor, &info)) {
+    return screen_rect;
+  }
+  const LONG dx = info.rcWork.left - info.rcMonitor.left;
+  const LONG dy = info.rcWork.top - info.rcMonitor.top;
+  RECT workspace = screen_rect;
+  ::OffsetRect(&workspace, static_cast<int>(-dx), static_cast<int>(-dy));
+  return workspace;
+}
+
 }  // namespace
 
 FwShellBridge::FwShellBridge(HWND hwnd, flutter::BinaryMessenger* messenger)
@@ -280,10 +300,8 @@ void FwShellBridge::HandleMethodCall(
       WINDOWPLACEMENT wp = {};
       wp.length = sizeof(wp);
       if (::GetWindowPlacement(hwnd_, &wp)) {
-        wp.rcNormalPosition.left = *x;
-        wp.rcNormalPosition.top = *y;
-        wp.rcNormalPosition.right = *x + *width;
-        wp.rcNormalPosition.bottom = *y + *height;
+        const RECT screen_rect = {*x, *y, *x + *width, *y + *height};
+        wp.rcNormalPosition = ScreenRectToWorkspaceRect(hwnd_, screen_rect);
         ::SetWindowPlacement(hwnd_, &wp);
       }
       result->Success();

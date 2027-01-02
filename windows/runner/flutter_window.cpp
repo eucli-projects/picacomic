@@ -8,6 +8,7 @@
 #include <flutter/standard_method_codec.h>
 #include <winhttp.h>
 
+#include <cstdint>
 #include <optional>
 #include <string>
 
@@ -33,6 +34,19 @@ std::optional<std::string> GetSystemProxy() {
     ::GlobalFree(net.lpszProxyBypass);
   }
   return proxy;
+}
+
+std::optional<uint32_t> ReadColorArg(const flutter::EncodableValue* value) {
+  if (value == nullptr) {
+    return std::nullopt;
+  }
+  if (const auto* v = std::get_if<int64_t>(value)) {
+    return static_cast<uint32_t>(*v);
+  }
+  if (const auto* v = std::get_if<int32_t>(value)) {
+    return static_cast<uint32_t>(*v);
+  }
+  return std::nullopt;
 }
 
 }  // namespace
@@ -103,10 +117,9 @@ bool FlutterWindow::OnCreate() {
   title_bar_channel.SetMethodCallHandler(
       [this](const flutter::MethodCall<>& call,
              const std::unique_ptr<flutter::MethodResult<>>& result) {
-        const auto* raw = call.arguments();
-        const auto* argb = raw ? std::get_if<int64_t>(raw) : nullptr;
-        if (!argb) {
-          result->Error("INVALID_ARGS", "Expected int64 caption color");
+        const auto argb = ReadColorArg(call.arguments());
+        if (!argb.has_value()) {
+          result->Error("INVALID_ARGS", "Expected int32/int64 caption color");
           return;
         }
         const auto value = static_cast<COLORREF>(*argb);
