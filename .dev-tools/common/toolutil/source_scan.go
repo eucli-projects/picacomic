@@ -31,6 +31,7 @@ var ignoredWalkDirs = map[string]bool{
 	".nuxt":                true,
 	".worktrees":           true,
 	".dev-workspace":       true,
+	".ci-logs":             true,
 	"release-raw-artifact": true,
 	"management":           true,
 }

@@ -1,6 +1,6 @@
 # PicaComic（FastWindow 维护版）
 
-基于开源多源漫画阅读器 `Pacalini/PicaComic`（MIT License）持续维护的桌面端与自托管服务端版本：完整接入 **FastWindow v5 桌面宿主协议**、`user-data/` 扁平便携自隔离、自研私有漫画服务器全家桶，并对齐 `eucli-repo-base@0.1.0` 与 `eucli-test-base@0.10.1` 测试治理与三层云端发布体系。
+基于开源多源漫画阅读器 `Pacalini/PicaComic`（MIT License）持续维护的桌面端与自托管服务端版本：完整接入 **FastWindow v5 桌面宿主协议**、`user-data/` 扁平便携自隔离、自研私有漫画服务器全家桶，并对齐 `eucli-templates.json` 所声明的测试治理底座与三层云端发布体系。
 
 **职责边界**
 - 负责：提供内置多漫画源与私有服务器联动能力的 Windows 扁平便携桌面客户端、独立自托管 Dart 服务端（`backend/`）、FastWindow 宿主窗口/托盘/单实例控制协议与仓库级自动化测试打包链路。
@@ -9,6 +9,7 @@
 ## 场景速查
 
 - **快速本地自检**：`go -C .dev-tools run ./cmd/run-actions --root .. verify-fast`（静态检查、文档一跳门禁、密钥扫描、版本一致、Flutter 单测与打包脚本自测）。
+- **同步云端日志档案**：`go -C .dev-tools run ./cmd/ci-logs --root ..`（或动作 `ci-logs-sync`，增量拉取最近 100 次云端测试与发版完整日志及耗时索引；多分支开发空间落外层 `runtime/ci-logs/`，单仓落 `.ci-logs/`，自带局部 `.gitignore` 绝不入库）。
 - **编译并打出 Windows 扁平便携商店基础包**：`go -C .dev-tools run ./cmd/run-actions --root .. package`。
 - **实机隔离自检**：`go -C .dev-tools run ./cmd/run-actions --root .. atom-verify-app-isolation`（拉起真实 `pica_comic.exe` 隔离实例，验证 `stdout` 控制就绪、HTTP 鉴权、`user-data/` 落盘与优雅退出）。
 - **手动触发云端发布**：`gh workflow run release.yml -f dry_run=true`（预演）或 `gh workflow run release.yml -f dry_run=false`（正式发布）。
@@ -31,14 +32,15 @@
 
 | 工具 / 模块 | 干嘛的 | 什么时候翻阅 |
 | --- | --- | --- |
-| [共享支撑底座 (`common/`)](.dev-tools/common/README.md) | 零依赖公共支撑：自隔离会话、进程树回收、哨兵目录、零污染守卫、造数引擎与 CI 路由 | 维护或扩展仓库级验证原子时 |
+| [共享支撑底座 (`common/`)](.dev-tools/common/README.md) | 零依赖公共支撑：自隔离会话、进程树回收、哨兵目录、零污染守卫、造数引擎、CI 路由与日志归档 | 维护或扩展仓库级验证原子时 |
 | [跨平台动作执行器 (`run-actions`)](.dev-tools/cmd/run-actions/README.md) | 读取 `eucli-run.json` 顺序或有界并行编排动作并透传退出码 | 维护分层验证入口时 |
-| [云端 CI 路由器 (`ci-route`)](.dev-tools/cmd/ci-route/README.md) | 将 `verify-all` / `verify-instances` 默认路由云端 CI 并保留 `*-local` 本机兜底 | 排查云端验证路由或离线兜底时 |
+| [云端 CI 路由器 (`ci-route`)](.dev-tools/cmd/ci-route/README.md) | 将 `verify-all` / `verify-instances` 默认路由云端 CI（跑完自动归档日志）并保留 `*-local` 本机兜底 | 排查云端验证路由或离线兜底时 |
+| [云端日志滚动档案 (`ci-logs`)](.dev-tools/cmd/ci-logs/README.md) | 增量拉取最近 100 次云端测试与发版完整日志、作业耗时与汇总索引，自适应单仓/多分支空间落点并自带局部忽略 | 定期复盘云端耗时瓶颈、偶发抖动与历史失败根因时 |
 | [测试数据生成器 (`eucli-testdata`)](.dev-tools/cmd/eucli-testdata/README.md) | 确定性外部目录测试数据生成器（`list` / `generate` / `clean`） | 准备隔离测试数据时 |
 | [应用验证工具总目录 (`general-verification-tools/`)](.dev-tools/general-verification-tools/README.md) | 面向真实桌面产物的应用级黑盒验证原子集合 | 扩展或查阅实机验收工具时 |
 | [真实双开隔离自检 (`verify-app-isolation`)](.dev-tools/general-verification-tools/verify-app-isolation/README.md) | 拉起真实 `pica_comic.exe` 双实例验收 `user-data/`、单实例转发、优先级与控制协议 | 本地或 Windows CI 执行真机隔离验收时 |
 
-### 三、基础底座验证原子（`eucli-test-base@0.10.1`）
+### 三、基础底座验证原子（`eucli-test-base`，版本见 `eucli-templates.json`）
 
 | 验证原子 | 干嘛的 | 覆盖边界 |
 | --- | --- | --- |

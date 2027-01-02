@@ -16,7 +16,7 @@
 3. **客户端体验增强**
    - 主页布局重构、页面切换保活与滚动位置记忆、详情页预览与标签组合搜索、登录态同步修复。
 4. **工程治理、自动化测试底座与云端三层发布流**
-   - 叠加 `eucli-repo-base@0.1.0` 与 `eucli-test-base@0.10.1` 纯 Go 测试治理底座，补齐扁平自包含 Windows 打包脚本、声明式随包中文字体（取代旧版构建期改写 `pubspec.yaml` 的 `windows/build_windows.py` 与 Inno Setup 安装包脚本）、三处版本号一致校验、一跳文档门禁与 `fast-window-release-workflows` 三层发布流。
+   - 叠加 `eucli-repo-base` 与 `eucli-test-base` 纯 Go 测试治理底座（版本见根目录 `eucli-templates.json`），补齐扁平自包含 Windows 打包脚本、声明式随包中文字体（取代旧版构建期改写 `pubspec.yaml` 的 `windows/build_windows.py` 与 Inno Setup 安装包脚本）、三处版本号一致校验、一跳文档门禁与 `fast-window-release-workflows` 三层发布流。
 
 ## 二、继续沿用上游的部分
 

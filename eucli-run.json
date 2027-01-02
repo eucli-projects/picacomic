@@ -1,5 +1,5 @@
 {
-  "$comment": "picacomic 统一动作清单（eucli-run.json）：叠加 eucli-repo-base@0.1.0 与 eucli-test-base@0.10.1，挂载 Flutter/Dart 静态分析与单测、扁平 Windows 打包、真实双开隔离沙箱验收及云端 CI 路由。",
+  "$comment": "picacomic 统一动作清单（eucli-run.json）：叠加 eucli-templates.json 所声明模板底座，挂载 Flutter/Dart 静态分析与单测、扁平 Windows 打包、真实双开隔离沙箱验收、云端 CI 路由与日志滚动归档。",
   "actions": {
     "doc-check": "edm check --mode source --strict .",
     "secret-scan": "gitleaks dir --config .gitleaks.toml --redact .",
@@ -54,6 +54,7 @@
     "verify-all": "go -C .dev-tools run ./cmd/ci-route --root .. --action verify-all --local-action verify-all-local",
     "verify-all-local": "go -C .dev-tools run ./cmd/run-actions --root .. verify-static verify-unit verify-instances-local",
     "ci-status": "gh run list --limit 5",
-    "ci-watch": "gh run watch --interval 30 --exit-status"
+    "ci-watch": "gh run watch --interval 30 --exit-status",
+    "ci-logs-sync": "go -C .dev-tools run ./cmd/ci-logs --root .."
   }
 }
