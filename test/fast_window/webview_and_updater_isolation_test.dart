@@ -113,7 +113,7 @@ void main() {
             createdFolders.add(folder);
             return _FakeWebViewEnvironment(folder);
           },
-          managerFactory: (env) => _FakeCookieManager(env),
+          managerFactory: _FakeCookieManager.new,
         );
         final expectedFolder = resolveWebView2UserDataDir(
           Directory(cfg.userDataDir),
@@ -139,7 +139,7 @@ void main() {
             createdFolders.add(folder);
             return _FakeWebViewEnvironment(folder);
           },
-          managerFactory: (env) => _FakeCookieManager(env),
+          managerFactory: _FakeCookieManager.new,
         );
         expect(createdFolders, hasLength(1));
         expect(
@@ -151,7 +151,7 @@ void main() {
         final mobileManager =
             await IsolatedWindowsWebViewEnvironment.cookieManager(
           isWindowsOverride: false,
-          managerFactory: (env) => _FakeCookieManager(env),
+          managerFactory: _FakeCookieManager.new,
         );
         expect((mobileManager as _FakeCookieManager).boundEnvironment, isNull);
       },
